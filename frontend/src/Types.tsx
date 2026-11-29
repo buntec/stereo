@@ -355,7 +355,12 @@ export type ClientMsg =
   | { type: "get-youtube-playlist"; id?: number; url: string }
   /** Videos to pick a track's video from; a YouTube video link gives just that video. */
   | { type: "search-youtube-videos"; id?: number; query: string }
-  | { type: "set-repo"; path: string }
+  | {
+      type: "set-repo";
+      path: string;
+      /** Reselected after a lost connection, by a page that had it selected. */
+      resume?: boolean;
+    }
   | { type: "clone-repo"; url: string; id?: number }
   | { type: "list-repos" }
   | { type: "list-collections" }

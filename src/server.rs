@@ -42,6 +42,9 @@ use crate::{
 /// How long collection changes wait before being committed and pushed, so that a burst of
 /// edits/ratings/plays becomes one commit and one network round-trip instead of one per change.
 const GIT_SYNC_DELAY: Duration = Duration::from_secs(5 * 60);
+/// How long a sync that found a repo in step with its remote spares selecting it another check
+/// for upstream changes.
+const UPSTREAM_CHECK_REUSE: Duration = Duration::from_secs(60 * 60);
 
 /// Pending debounced syncs, keyed by canonical repo path. An entry exists only while its task is
 /// still waiting out `GIT_SYNC_DELAY`; the task removes it before it starts syncing.
@@ -83,6 +86,63 @@ static PLAYLISTS_CHANGED: LazyLock<broadcast::Sender<PlaylistsChanged>> =
 fn announce_playlists_changed(origin: uuid::Uuid, repo: PathBuf) {
     // An error only means there are no sessions to tell.
     let _ = PLAYLISTS_CHANGED.send(PlaylistsChanged { origin, repo });
+}
+
+/// The status of a sync no session is waiting on (`schedule_git_sync`), for every session that
+/// has its repo: the session that scheduled it may have gone, e.g. reconnected.
+#[derive(Clone, Debug)]
+struct RepoStatus {
+    repo: PathBuf,
+    report: git::SyncReport,
+}
+
+static REPO_STATUS: LazyLock<broadcast::Sender<RepoStatus>> =
+    LazyLock::new(|| broadcast::channel(64).0);
+
+/// Each repo's last `RepoStatus`, re-sent to a session that missed some.
+static LAST_REPO_STATUS: LazyLock<Mutex<HashMap<PathBuf, git::SyncReport>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn announce_repo_status(repo: &Path, report: git::SyncReport) {
+    let repo = sync_key(repo);
+    LAST_REPO_STATUS
+        .lock()
+        .expect("repo status poisoned")
+        .insert(repo.clone(), report.clone());
+    // An error only means there are no sessions to tell.
+    let _ = REPO_STATUS.send(RepoStatus { repo, report });
+}
+
+/// Feeds `RepoStatus` announcements into this session's event queue.
+async fn forward_repo_status(events: mpsc::Sender<SessionEvent>) {
+    let mut statuses = REPO_STATUS.subscribe();
+    loop {
+        match statuses.recv().await {
+            Ok(RepoStatus { repo, report }) => {
+                let event = InternalEvent::RepoStatus { repo, report };
+                if events.send(SessionEvent::Internal(event)).await.is_err() {
+                    break;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(missed)) => {
+                tracing::warn!("Missed {missed} repo status announcements");
+                // Whatever was missed, each repo's latest status is what counts.
+                let latest: Vec<_> = LAST_REPO_STATUS
+                    .lock()
+                    .expect("repo status poisoned")
+                    .iter()
+                    .map(|(repo, report)| (repo.clone(), report.clone()))
+                    .collect();
+                for (repo, report) in latest {
+                    let event = InternalEvent::RepoStatus { repo, report };
+                    if events.send(SessionEvent::Internal(event)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
 }
 
 /// Feeds other sessions' `PlaylistsChanged` announcements into this session's event queue.
@@ -187,10 +247,17 @@ enum InternalEvent {
         from: PathBuf,
         to: Option<PathBuf>,
     },
-    /// A sync that may have updated the repo's working tree finished; the repo's collection list
-    /// is re-sent so the client reopens its collection.
+    /// An update sync of `repo` that this session started, which may have changed the working
+    /// tree, finished with `report`. If the session still has `repo`, it gets the report and the
+    /// repo's collection list, and the client reopens its collection.
     RepoSynced {
         repo: PathBuf,
+        report: git::SyncReport,
+    },
+    /// A background sync of `repo` (canonical, `sync_key`) reports `report`.
+    RepoStatus {
+        repo: PathBuf,
+        report: git::SyncReport,
     },
     CloneFinished {
         id: i64,
@@ -214,7 +281,9 @@ struct SessionState {
     pool: Option<sqlx::SqlitePool>,
     collection: Option<Collection>,
     repo: Option<std::path::PathBuf>,
-    repo_sync_task: Option<tokio::task::JoinHandle<()>>,
+    /// The update sync this session started, and the repo it syncs: the session may have
+    /// selected another since.
+    repo_sync_task: Option<(PathBuf, tokio::task::JoinHandle<()>)>,
     search_task: Option<tokio::task::JoinHandle<()>>,
     health_check_task: Option<tokio::task::JoinHandle<()>>,
     /// The running `FindSimilarTracks` lookup and its request id.
@@ -555,6 +624,7 @@ async fn handle_socket(mut socket: WebSocket, settings: Arc<Settings>, paired: O
     let recv_task = tokio::spawn(recv_loop(ws_stream, event_tx.clone()));
     let moves_task = tokio::spawn(forward_collection_moves(uid, event_tx.clone()));
     let playlist_changes_task = tokio::spawn(forward_playlist_changes(uid, event_tx.clone()));
+    let repo_status_task = tokio::spawn(forward_repo_status(event_tx.clone()));
     let send_task = tokio::spawn(send_loop(server_rx, ws_sink));
 
     // Send initial messages
@@ -637,6 +707,7 @@ async fn handle_socket(mut socket: WebSocket, settings: Arc<Settings>, paired: O
     recv_task.abort();
     moves_task.abort();
     playlist_changes_task.abort();
+    repo_status_task.abort();
     for task in [downloads_task, tailscale_task, update_task]
         .into_iter()
         .flatten()
@@ -863,44 +934,56 @@ async fn schedule_git_sync(tx: &mpsc::Sender<MsgServer>, repo: PathBuf, db_path:
         if scheduled.get(&key).is_some_and(|task| !task.is_finished()) {
             false
         } else {
-            let tx = tx.clone();
             let task_key = key.clone();
+            // Its status goes to every session with the repo, not just this one.
             let task = tokio::spawn(async move {
                 tokio::time::sleep(GIT_SYNC_DELAY).await;
+                // Before it no longer counts as scheduled: a selection in between, while the sync
+                // waits for the repo lock, must not find the repo in step with unpushed changes.
+                git::forget_in_step(&repo);
                 SCHEDULED_SYNCS
                     .lock()
                     .expect("sync schedule poisoned")
                     .remove(&task_key);
-                send_git_status(
-                    &tx,
+                announce_repo_status(
+                    &repo,
                     git::SyncReport {
                         state: crate::message::GitSyncState::Syncing,
                         message: "Saving collection changes".into(),
                         retryable: false,
                     },
-                )
-                .await;
-                let report = git::sync_repository(repo, Some(db_path), false, None).await;
-                send_git_status(&tx, report).await;
+                );
+                let report = git::sync_repository(repo.clone(), Some(db_path), false, None).await;
+                announce_repo_status(&repo, report);
             });
             scheduled.insert(key, task);
             true
         }
     };
     if newly_scheduled {
-        send_git_status(
-            tx,
-            git::SyncReport {
-                state: crate::message::GitSyncState::LocalChanges,
-                message: format!(
-                    "Changes will be synced within {} minutes",
-                    GIT_SYNC_DELAY.as_secs() / 60
-                ),
-                retryable: true,
-            },
-        )
-        .await;
+        send_git_status(tx, pending_sync_report()).await;
     }
+}
+
+/// The status of a repo whose changes wait for a scheduled sync.
+fn pending_sync_report() -> git::SyncReport {
+    git::SyncReport {
+        state: crate::message::GitSyncState::LocalChanges,
+        message: format!(
+            "Changes will be synced within {} minutes",
+            GIT_SYNC_DELAY.as_secs() / 60
+        ),
+        retryable: true,
+    }
+}
+
+/// Whether a sync of `repo` is scheduled and not yet started.
+fn sync_scheduled(repo: &Path) -> bool {
+    SCHEDULED_SYNCS
+        .lock()
+        .expect("sync schedule poisoned")
+        .get(&sync_key(repo))
+        .is_some_and(|task| !task.is_finished())
 }
 
 /// Drops a pending debounced sync of `repo`, for callers about to sync it right away.
@@ -921,11 +1004,11 @@ async fn schedule_collection_sync(state: &SessionState, tx: &mpsc::Sender<MsgSer
     }
 }
 
+/// Whether an update sync this session started of its current repo is still running.
 fn repo_sync_running(state: &SessionState) -> bool {
-    state
-        .repo_sync_task
-        .as_ref()
-        .is_some_and(|task| !task.is_finished())
+    state.repo_sync_task.as_ref().is_some_and(|(repo, task)| {
+        state.repo.as_deref() == Some(repo.as_path()) && !task.is_finished()
+    })
 }
 
 /// Makes `repo` the session's repo and syncs it, allowing upstream changes to be applied. Its
@@ -948,9 +1031,59 @@ async fn activate_repo(
     // Taken before spawning so that a `SetCollection` can't open this repo's databases until the
     // sync (which may replace them) is done.
     let guard = git::lock_repository(&repo).await;
-    state.repo_sync_task = Some(spawn_update_sync(
-        tx, events, guard, repo, resolution, status,
-    ));
+    let task = spawn_update_sync(tx, events, guard, repo.clone(), resolution, status);
+    state.repo_sync_task = Some((repo, task));
+}
+
+/// Makes `repo` the session's repo without checking for upstream changes, if a sync found it in
+/// step with its remote within `UPSTREAM_CHECK_REUSE`, and sends its collections straight away.
+/// Returns false, changing nothing, if there was no such sync.
+async fn reuse_repo(
+    state: &mut SessionState,
+    tx: &mpsc::Sender<MsgServer>,
+    data_home: &Path,
+    repo: &Path,
+) -> bool {
+    if git::in_step_since(repo, UPSTREAM_CHECK_REUSE).is_none() {
+        return false;
+    }
+    // Waits out a sync that may be changing the working tree, e.g. another session's applying
+    // upstream changes, and asks again: a sync under way clears the record until it's done.
+    let _guard = git::lock_repository(repo).await;
+    let Some(report) = git::in_step_since(repo, UPSTREAM_CHECK_REUSE) else {
+        return false;
+    };
+    if let Some(old_pool) = state.pool.take() {
+        old_pool.close().await;
+    }
+    state.collection = None;
+    state.repo = Some(repo.to_path_buf());
+    // Changes made since wait for a scheduled sync, whose outcome every session with the repo
+    // hears (`RepoStatus`).
+    let report = if sync_scheduled(repo) {
+        pending_sync_report()
+    } else {
+        report
+    };
+    send_git_status(tx, report).await;
+    // Under the lock, so that the list can't be from before a sync that is about to rename.
+    send_repo_contents(tx, repo, data_home).await;
+    true
+}
+
+/// What a client needs once its repo is ready: its collections, remote and playlists.
+async fn send_repo_contents(tx: &mpsc::Sender<MsgServer>, repo: &Path, data_home: &Path) {
+    let _ = tx
+        .send(MsgServer::Collections {
+            collections: utils::list_repo_collections(repo),
+        })
+        .await;
+    let _ = tx
+        .send(MsgServer::GitRemote {
+            url: git::get_remote(repo).await,
+        })
+        .await;
+    send_playlists(tx, repo, data_home).await;
 }
 
 /// Repo containing a collection file, if that file lives directly in a git repo.
@@ -1137,19 +1270,17 @@ async fn handle_internal(
             }
         }
 
-        InternalEvent::RepoSynced { repo } => {
+        InternalEvent::RepoSynced { repo, report } => {
+            // The session may have selected another repo since, whose status this isn't.
             if state.repo.as_deref() == Some(repo.as_path()) {
-                let _ = tx
-                    .send(MsgServer::Collections {
-                        collections: utils::list_repo_collections(&repo),
-                    })
-                    .await;
-                let _ = tx
-                    .send(MsgServer::GitRemote {
-                        url: git::get_remote(&repo).await,
-                    })
-                    .await;
-                send_playlists(tx, &repo, data_home).await;
+                send_git_status(tx, report).await;
+                send_repo_contents(tx, &repo, data_home).await;
+            }
+        }
+
+        InternalEvent::RepoStatus { repo, report } => {
+            if state.repo.as_deref().is_some_and(|r| sync_key(r) == repo) {
+                send_git_status(tx, report).await;
             }
         }
 
@@ -1250,7 +1381,7 @@ async fn handle_msg(state: &mut SessionState, ctx: &Ctx<'_>, msg: MsgClient) -> 
             }));
         }
 
-        MsgClient::SetRepo { path } => {
+        MsgClient::SetRepo { path, resume } => {
             let repo_path = std::path::PathBuf::from(&path);
             if !repo_path.is_dir() || !repo_path.starts_with(home) {
                 notify(tx, "Invalid repo path", "error").await;
@@ -1259,6 +1390,12 @@ async fn handle_msg(state: &mut SessionState, ctx: &Ctx<'_>, msg: MsgClient) -> 
             // Don't stack another update sync on one still running for the same repo (e.g. a
             // client re-sending its selection after a reconnect).
             if state.repo.as_deref() == Some(repo_path.as_path()) && repo_sync_running(state) {
+                return Ok(());
+            }
+            // A page resuming after a lost connection (e.g. a phone's locked screen) needn't wait
+            // for another check of a repo a sync found in step moments ago. One that's opened,
+            // or switches repos, gets the latest.
+            if resume && reuse_repo(state, tx, data_home, &repo_path).await {
                 return Ok(());
             }
             activate_repo(
@@ -3284,9 +3421,11 @@ fn spawn_update_sync(
         .await;
         let report =
             git::sync_repository_with_guard(guard, repo.clone(), None, true, resolution).await;
-        send_git_status(&tx, report).await;
         let _ = events
-            .send(SessionEvent::Internal(InternalEvent::RepoSynced { repo }))
+            .send(SessionEvent::Internal(InternalEvent::RepoSynced {
+                repo,
+                report,
+            }))
             .await;
     })
 }
@@ -3879,6 +4018,168 @@ mod tests {
             .filter(|m| m["type"] == "notification" && m["kind"] == "error")
             .collect();
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// Gives `repo` a local bare remote, so that a sync can be `Synced`.
+    async fn add_remote(home: &Path, repo: &Path) {
+        let remote = home.join(format!(
+            "{}.git",
+            repo.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir(&remote).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .current_dir(&remote)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        git::set_remote(repo, Some(remote.to_str().unwrap()))
+            .await
+            .unwrap();
+    }
+
+    fn is_git_status(m: &Value, state: &str) -> bool {
+        m["type"] == "git-sync-status" && m["state"] == state
+    }
+
+    /// Selects `repo` (`resume`: after a lost connection) and waits for it to be reported in
+    /// step with its remote.
+    async fn select_synced(client: &mut Client, repo: &Path, resume: bool) {
+        client
+            .send(json!({ "type": "set-repo", "path": repo, "resume": resume }))
+            .await;
+        client
+            .expect("synced", |m| is_git_status(m, "synced"))
+            .await;
+        client
+            .expect("collections", |m| m["type"] == "collections")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn only_a_resuming_page_skips_the_upstream_check() {
+        let home = tempfile::tempdir().unwrap();
+        let (repo, port) = start_backend(home.path(), &["music"]).await;
+        add_remote(home.path(), &repo).await;
+        let mut a = Client::connect(port).await;
+        select_synced(&mut a, &repo, false).await;
+
+        // A page opened (or switching repos) checks again,
+        let mut b = Client::connect(port).await;
+        b.send(json!({ "type": "set-repo", "path": &repo })).await;
+        let status = b.expect("status", |m| m["type"] == "git-sync-status").await;
+        assert!(is_git_status(&status, "syncing"), "{status}");
+        b.expect("synced", |m| is_git_status(m, "synced")).await;
+        // and one resuming doesn't.
+        let mut c = Client::connect(port).await;
+        c.send(json!({ "type": "set-repo", "path": &repo, "resume": true }))
+            .await;
+        let status = c.expect("status", |m| m["type"] == "git-sync-status").await;
+        assert!(is_git_status(&status, "synced"), "{status}");
+    }
+
+    #[tokio::test]
+    async fn reselecting_a_repo_in_step_lists_it_after_a_sync_under_way() {
+        let home = tempfile::tempdir().unwrap();
+        let (repo, port) = start_backend(home.path(), &["original"]).await;
+        add_remote(home.path(), &repo).await;
+        let mut a = Client::connect(port).await;
+        select_synced(&mut a, &repo, false).await;
+
+        // As if another session's sync were applying an upstream rename.
+        let guard = git::lock_repository(&repo).await;
+        let mut b = Client::connect(port).await;
+        b.send(json!({ "type": "set-repo", "path": &repo, "resume": true }))
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::rename(repo.join("original.db"), repo.join("renamed.db")).unwrap();
+        drop(guard);
+
+        let renamed = repo.join("renamed.db");
+        let list = b
+            .expect("collections", |m| m["type"] == "collections")
+            .await;
+        assert!(is_collection_list(&list, &[&renamed]), "{list}");
+    }
+
+    #[tokio::test]
+    async fn reselecting_a_repo_with_pending_changes_reports_them_and_their_sync() {
+        let home = tempfile::tempdir().unwrap();
+        let (repo, port) = start_backend(home.path(), &["music"]).await;
+        add_remote(home.path(), &repo).await;
+        let mut a = Client::connect(port).await;
+        select_synced(&mut a, &repo, false).await;
+        a.send(json!({ "type": "create-collection", "name": "fresh" }))
+            .await;
+        a.expect("local changes", |m| is_git_status(m, "local-changes"))
+            .await;
+        drop(a);
+
+        // A reconnect: in step before the change, which still waits for its sync.
+        let mut b = Client::connect(port).await;
+        b.send(json!({ "type": "set-repo", "path": &repo, "resume": true }))
+            .await;
+        let status = b.expect("status", |m| m["type"] == "git-sync-status").await;
+        assert!(is_git_status(&status, "local-changes"), "{status}");
+
+        // The scheduled sync's outcome reaches it, though another session scheduled it.
+        announce_repo_status(
+            &repo,
+            git::SyncReport {
+                state: crate::message::GitSyncState::Error,
+                message: "push failed".into(),
+                retryable: true,
+            },
+        );
+        b.expect("scheduled sync's outcome", |m| {
+            is_git_status(m, "error") && m["message"] == "push failed"
+        })
+        .await;
+        cancel_scheduled_sync(&repo);
+    }
+
+    #[tokio::test]
+    async fn switching_to_a_repo_in_step_leaves_the_previous_repos_sync_behind() {
+        let home = tempfile::tempdir().unwrap();
+        let (fast, port) = start_backend(home.path(), &["music"]).await;
+        add_remote(home.path(), &fast).await;
+        let slow = fast.parent().unwrap().join("slow");
+        git::init_if_needed(&slow).await.unwrap();
+        let mut a = Client::connect(port).await;
+        select_synced(&mut a, &fast, false).await;
+
+        // A fetch that takes a while, then fails.
+        git::set_remote(&slow, Some("ssh://stereo.invalid/music.git"))
+            .await
+            .unwrap();
+        let status = std::process::Command::new("git")
+            .args(["config", "core.sshCommand", "sleep 2; false"])
+            .current_dir(&slow)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        a.send(json!({ "type": "set-repo", "path": &slow })).await;
+        a.expect("syncing", |m| is_git_status(m, "syncing")).await;
+        a.pending.clear();
+        select_synced(&mut a, &fast, true).await;
+
+        // Its sync isn't the one under way, and its outcome isn't this repo's.
+        a.send(json!({ "type": "retry-git-sync" })).await;
+        a.expect("retry", |m| {
+            is_git_status(m, "syncing") && m["message"] == "Synchronizing repository"
+        })
+        .await;
+        a.expect("retried", |m| is_git_status(m, "synced")).await;
+        a.pending.clear();
+        // Long enough for the other repo's sync to fail.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        a.send(json!({ "type": "heartbeat", "timestamp": 1 })).await;
+        a.expect("heartbeat", |m| m["type"] == "heartbeat").await;
+        let failed = a.pending.iter().find(|m| {
+            m["type"] == "notification" && m["message"] == "Repository sync already in progress"
+                || m["type"] == "git-sync-status" && m["state"] != "synced"
+        });
+        assert!(failed.is_none(), "{failed:?}");
     }
 
     #[tokio::test]
