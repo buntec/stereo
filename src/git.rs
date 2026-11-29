@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
     process::Output,
     sync::{Arc, LazyLock, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::Context;
@@ -37,6 +37,33 @@ static NETWORK_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static RETRY_WORKERS: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+/// When each repo's last sync finished in step with its remote (`Synced`), and its report. Any
+/// other outcome removes the entry, e.g. a sync that found upstream changes it may not apply.
+/// By the wall clock, as the monotonic one stops while the machine sleeps.
+static IN_STEP: LazyLock<Mutex<HashMap<PathBuf, (SystemTime, SyncReport)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn repo_key(repo: &Path) -> PathBuf {
+    std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf())
+}
+
+fn record_outcome(repo: &Path, report: &SyncReport) {
+    let mut in_step = IN_STEP.lock().expect("sync record poisoned");
+    if report.state == GitSyncState::Synced {
+        in_step.insert(repo_key(repo), (SystemTime::now(), report.clone()));
+    } else {
+        in_step.remove(&repo_key(repo));
+    }
+}
+
+/// The report of `repo`'s last sync if it found the repo in step with its remote within
+/// `max_age`, so that checking for upstream changes again can wait.
+pub fn in_step_since(repo: &Path, max_age: Duration) -> Option<SyncReport> {
+    let in_step = IN_STEP.lock().expect("sync record poisoned");
+    let (at, report) = in_step.get(&repo_key(repo))?;
+    let age = SystemTime::now().duration_since(*at).ok()?;
+    (age <= max_age).then(|| report.clone())
+}
 
 #[derive(Debug, Clone)]
 pub struct SyncReport {
@@ -240,6 +267,11 @@ pub async fn get_remote(home: &Path) -> Option<String> {
 pub async fn set_remote(home: &Path, url: Option<&str>) -> anyhow::Result<()> {
     let lock = repo_lock(home);
     let _guard = lock.lock().await;
+    // In step with the old remote says nothing about the new one.
+    IN_STEP
+        .lock()
+        .expect("sync record poisoned")
+        .remove(&repo_key(home));
     let existing = get_remote(home).await;
     match (existing.as_deref(), url.filter(|u| !u.is_empty())) {
         (_, None) => {
@@ -1526,6 +1558,7 @@ pub async fn sync_repository_with_guard(
     )
     .await;
     drop(guard);
+    record_outcome(&repo, &report);
     if report.state == GitSyncState::Offline {
         schedule_offline_retry(repo);
     }
@@ -1644,6 +1677,47 @@ mod tests {
             .await
             .unwrap();
         assert!(ids.contains("two"));
+    }
+
+    #[tokio::test]
+    async fn only_a_sync_in_step_with_the_remote_spares_the_next_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let remote = temp.path().join("remote.git");
+        std::fs::create_dir(&remote).unwrap();
+        command(&remote, &["init", "--bare"]);
+        let first = temp.path().join("first");
+        init_if_needed(&first).await.unwrap();
+        set_remote(&first, Some(remote.to_str().unwrap()))
+            .await
+            .unwrap();
+        let db_path = first.join("music.db");
+        create_collection(&db_path, &track("one")).await;
+        let fresh = Duration::from_secs(60);
+        assert!(in_step_since(&first, fresh).is_none());
+
+        let report = sync_repository(first.clone(), Some(db_path), false, None).await;
+        assert_eq!(report.state, GitSyncState::Synced, "{}", report.message);
+        let reused = in_step_since(&first, fresh).expect("in step");
+        assert_eq!(reused.state, GitSyncState::Synced);
+        assert!(in_step_since(&first, Duration::ZERO).is_none());
+
+        // Another clone pushes: the first, finding upstream changes, is no longer in step.
+        let second = temp.path().join("second");
+        clone_repo(remote.to_str().unwrap(), &second).await.unwrap();
+        let second_db = second.join("music.db");
+        let pool = db::open_pool(&second_db).await.unwrap();
+        db::insert_track(&pool, &track("two"), false).await.unwrap();
+        pool.close().await;
+        let report = sync_repository(second.clone(), Some(second_db), false, None).await;
+        assert_eq!(report.state, GitSyncState::Synced, "{}", report.message);
+        let report = sync_repository(first.clone(), None, false, None).await;
+        assert_eq!(report.state, GitSyncState::RemoteAhead);
+        assert!(in_step_since(&first, fresh).is_none());
+
+        // Nor is one whose remote changed since.
+        assert!(in_step_since(&second, fresh).is_some());
+        set_remote(&second, None).await.unwrap();
+        assert!(in_step_since(&second, fresh).is_none());
     }
 
     #[tokio::test]

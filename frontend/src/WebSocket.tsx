@@ -33,6 +33,10 @@ export function useWebSocket<TMsgI, TMsgO extends BaseMessage>(
   // Ready once the server's first message arrives, not on open: a backend that rejects a
   // pairing code or token upgrades only to close straight away, sending nothing.
   const ready = useRef(false);
+  // Set from losing a ready connection until the next one is ready. Messages sent meanwhile are
+  // dropped rather than queued: the next connection's session has yet to select a repo and
+  // collection, which happens in reply to its first messages, so it couldn't handle them.
+  const lost = useRef(false);
   const callbacks = useRef<Map<number, Callback<TMsgI | { type: string }>>>(
     new Map(),
   );
@@ -44,6 +48,9 @@ export function useWebSocket<TMsgI, TMsgO extends BaseMessage>(
     let isUnmounted = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let retryNow = false;
+    // When a dropped connection was last retried at once, so that one dropping again and again
+    // is retried at the usual pace.
+    let lastQuickRetry = 0;
     reconnectNow.current = () => {
       if (isUnmounted) return;
       if (retry !== undefined) {
@@ -98,6 +105,7 @@ export function useWebSocket<TMsgI, TMsgO extends BaseMessage>(
         }
         if (!ready.current) {
           ready.current = true;
+          lost.current = false;
           setIsReady(true);
           onOpen?.();
         }
@@ -120,6 +128,7 @@ export function useWebSocket<TMsgI, TMsgO extends BaseMessage>(
 
       ws.current.onclose = (event: CloseEvent) => {
         logger.info("WebSocket closed: ", event);
+        const wasReady = ready.current;
         // Each connection starts its own heartbeat on open.
         if (heartbeatInterval.current) {
           clearInterval(heartbeatInterval.current);
@@ -127,12 +136,22 @@ export function useWebSocket<TMsgI, TMsgO extends BaseMessage>(
         }
         callbacks.current.forEach((cb) => cb({ type: "websocket-closed" }));
         callbacks.current.clear();
+        // Sent while this connection was ready but already dead, e.g. by a page woken from a
+        // locked screen before it noticed (their replies have just been failed): see `lost`.
+        if (wasReady) {
+          queue.current = [];
+          lost.current = true;
+        }
         ready.current = false;
         setIsReady(false);
         onClose(event);
         if (!isUnmounted) {
           logger.info("Attempting to reconnect WebSocket...");
-          retry = setTimeout(() => connect(), retryNow ? 0 : 3000);
+          // A ready connection that drops (e.g. while the screen was locked) is retried at once,
+          // before the page shows it as lost; a failed attempt after a pause.
+          const quick = wasReady && Date.now() - lastQuickRetry > 3000;
+          if (quick) lastQuickRetry = Date.now();
+          retry = setTimeout(() => connect(), retryNow || quick ? 0 : 3000);
         }
       };
     }
@@ -140,9 +159,22 @@ export function useWebSocket<TMsgI, TMsgO extends BaseMessage>(
     // if we connect immediately, the first attempt fails (for the dev server)
     retry = setTimeout(() => connect(), 500);
 
+    // A page coming back (an unlocked phone, a restored tab, a network that returns) retries
+    // a lost connection now rather than at the next attempt.
+    const onResume = () => {
+      if (document.visibilityState === "visible" && !ready.current)
+        reconnectNow.current();
+    };
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("pageshow", onResume);
+    window.addEventListener("online", onResume);
+
     return () => {
       isUnmounted = true;
       clearTimeout(retry);
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("pageshow", onResume);
+      window.removeEventListener("online", onResume);
       if (heartbeatInterval.current) {
         clearInterval(heartbeatInterval.current);
       }
@@ -162,7 +194,13 @@ export function useWebSocket<TMsgI, TMsgO extends BaseMessage>(
     }
   }, [isReady]);
 
+  /** Sends `o`, or queues it until the first connection is ready. Returns false if it was
+   * dropped, as it is while a lost connection is down (see `lost`). */
   const sendMsg = useCallback((o: TMsgO) => {
+    if (lost.current) {
+      logger.debug(`Dropped WS message while reconnecting: ${o.type}`);
+      return false;
+    }
     queue.current.push(o);
     if (ready.current && ws.current?.readyState === WebSocket.OPEN) {
       while (queue.current.length > 0) {
@@ -172,6 +210,7 @@ export function useWebSocket<TMsgI, TMsgO extends BaseMessage>(
         }
       }
     }
+    return true;
   }, []);
 
   const requestReply = useCallback(
@@ -191,7 +230,13 @@ export function useWebSocket<TMsgI, TMsgO extends BaseMessage>(
         }, timeout);
       }
 
-      sendMsg(msgWithId);
+      if (!sendMsg(msgWithId)) {
+        // Asynchronously, as replies are.
+        queueMicrotask(() => {
+          callbacks.current.get(id)?.({ type: "websocket-closed" });
+          callbacks.current.delete(id);
+        });
+      }
     },
     [sendMsg],
   );

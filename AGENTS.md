@@ -93,9 +93,14 @@ The CLI provides `version` and macOS launchd commands `install`, `uninstall` and
 - **`git.rs`** manages repositories under `~/.local/share/stereo/gitrepos` by default.
   A repo may track a Git remote. `schedule_git_sync` in `server.rs` coalesces edits
   into a sync five minutes after the first change. Startup sync picks up uncommitted
-  changes. The repo lock guards DB writes, commits and merges. A separate network
-  lock serializes fetch and push, so background sync can drop the repo lock before
-  waiting on the network. Both locks are process-local. Diverged collections are merged
+  changes. Selecting a repo (`SetRepo`) checks for and applies upstream changes before
+  its collections are listed, unless a sync found it in step with its remote within an
+  hour (`git::in_step_since`), so that a page reconnecting, e.g. after a phone's screen
+  was locked, reopens its collection at once. The client drops messages sent while a lost
+  connection is down (`WebSocket.tsx`), as the new session has yet to select a repo.
+  The repo lock guards DB writes, commits and merges. A separate network lock
+  serializes fetch and push, so background sync can drop the repo lock before waiting
+  on the network. Both locks are process-local. Diverged collections are merged
   per track and field. Play counts add up both sides' plays since the merge base, so Stereo
   commits as `Stereo on <hostname>` with a per-clone id (`stereo.authorId` in the clone's
   config): otherwise two clones' identical commits would be one. `data_dir.rs` locks

@@ -434,6 +434,8 @@ const notInViewNotification: Action = {
 const PLAYLIST_AUTO_SYNC_INTERVAL_MS = 60 * 60 * 1000;
 /** How often the open tab looks for playlists due for an update. */
 const PLAYLIST_AUTO_SYNC_CHECK_MS = 5 * 60 * 1000;
+/** How long a lost connection may take to come back before a toast says it's lost. */
+const CONNECTION_LOST_GRACE_MS = 2000;
 
 const NO_SEARCH_SOURCES_MESSAGE = "Choose a source in Search options";
 const NO_LABEL_SOURCES_MESSAGE =
@@ -1264,6 +1266,8 @@ function App() {
   // The repo selected on the current connection. The server forgets it when the socket drops,
   // so it is reset on close and re-sent once the new connection lists its repos.
   const activeRepo = useRef<string | null>(null);
+  // The pending toast for a lost connection, shown unless it comes back first.
+  const lostToast = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   const wsOnClose = useCallback(
     (ev: CloseEvent) => {
@@ -1292,20 +1296,30 @@ function App() {
         });
         return;
       }
-      dispatch({
-        type: "notification",
-        message: connectionLostMessage(wasConnected.current, ev.reason),
-        kind: "warn",
-      });
+      const message = connectionLostMessage(wasConnected.current, ev.reason);
+      // A lost connection is retried at once, and one that comes back straight away (e.g.
+      // after the screen was locked) isn't worth a toast.
+      if (wasConnected.current) {
+        if (lostToast.current === undefined)
+          lostToast.current = setTimeout(() => {
+            lostToast.current = undefined;
+            dispatch({ type: "notification", message, kind: "warn" });
+          }, CONNECTION_LOST_GRACE_MS);
+        return;
+      }
+      dispatch({ type: "notification", message, kind: "warn" });
     },
     [dispatch],
   );
 
   const wsOnOpen = useCallback(() => {
     wasConnected.current = true;
+    clearTimeout(lostToast.current);
+    lostToast.current = undefined;
     setSignIn(null);
     dispatch({ type: "dismiss-connection-closed-notification" });
   }, [dispatch]);
+  useEffect(() => () => clearTimeout(lostToast.current), []);
 
   const {
     sendMsg,
@@ -2707,7 +2721,14 @@ function App() {
     playlistsRef.current = playlists;
   });
   const autoSyncPlaylists = useCallback(() => {
-    if (!backendReady || document.visibilityState !== "visible") return;
+    // Only on a connection that has selected the repo: a page woken from a locked screen
+    // checks before noticing that its connection, and the server's repo with it, is gone.
+    if (
+      !backendReady ||
+      activeRepo.current === null ||
+      document.visibilityState !== "visible"
+    )
+      return;
     const now = Date.now();
     for (const p of playlistsRef.current) {
       for (const service of ["spotify", "youtube"] as const) {

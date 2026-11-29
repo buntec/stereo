@@ -42,6 +42,9 @@ use crate::{
 /// How long collection changes wait before being committed and pushed, so that a burst of
 /// edits/ratings/plays becomes one commit and one network round-trip instead of one per change.
 const GIT_SYNC_DELAY: Duration = Duration::from_secs(5 * 60);
+/// How long a sync that found a repo in step with its remote spares selecting it another check
+/// for upstream changes.
+const UPSTREAM_CHECK_REUSE: Duration = Duration::from_secs(60 * 60);
 
 /// Pending debounced syncs, keyed by canonical repo path. An entry exists only while its task is
 /// still waiting out `GIT_SYNC_DELAY`; the task removes it before it starts syncing.
@@ -953,6 +956,39 @@ async fn activate_repo(
     ));
 }
 
+/// Makes `repo` the session's repo without syncing it, as one found in step with its remote
+/// moments ago (`report`), and sends its collections straight away.
+async fn reuse_repo(
+    state: &mut SessionState,
+    tx: &mpsc::Sender<MsgServer>,
+    data_home: &Path,
+    repo: PathBuf,
+    report: git::SyncReport,
+) {
+    if let Some(old_pool) = state.pool.take() {
+        old_pool.close().await;
+    }
+    state.collection = None;
+    state.repo = Some(repo.clone());
+    send_git_status(tx, report).await;
+    send_repo_contents(tx, &repo, data_home).await;
+}
+
+/// What a client needs once its repo is ready: its collections, remote and playlists.
+async fn send_repo_contents(tx: &mpsc::Sender<MsgServer>, repo: &Path, data_home: &Path) {
+    let _ = tx
+        .send(MsgServer::Collections {
+            collections: utils::list_repo_collections(repo),
+        })
+        .await;
+    let _ = tx
+        .send(MsgServer::GitRemote {
+            url: git::get_remote(repo).await,
+        })
+        .await;
+    send_playlists(tx, repo, data_home).await;
+}
+
 /// Repo containing a collection file, if that file lives directly in a git repo.
 fn collection_repo(path: &Path) -> Option<PathBuf> {
     path.parent()
@@ -1139,17 +1175,7 @@ async fn handle_internal(
 
         InternalEvent::RepoSynced { repo } => {
             if state.repo.as_deref() == Some(repo.as_path()) {
-                let _ = tx
-                    .send(MsgServer::Collections {
-                        collections: utils::list_repo_collections(&repo),
-                    })
-                    .await;
-                let _ = tx
-                    .send(MsgServer::GitRemote {
-                        url: git::get_remote(&repo).await,
-                    })
-                    .await;
-                send_playlists(tx, &repo, data_home).await;
+                send_repo_contents(tx, &repo, data_home).await;
             }
         }
 
@@ -1259,6 +1285,12 @@ async fn handle_msg(state: &mut SessionState, ctx: &Ctx<'_>, msg: MsgClient) -> 
             // Don't stack another update sync on one still running for the same repo (e.g. a
             // client re-sending its selection after a reconnect).
             if state.repo.as_deref() == Some(repo_path.as_path()) && repo_sync_running(state) {
+                return Ok(());
+            }
+            // A repo synced moments ago (e.g. by this page before its phone was locked) has
+            // little to fetch, and checking again would hold up its collection.
+            if let Some(report) = git::in_step_since(&repo_path, UPSTREAM_CHECK_REUSE) {
+                reuse_repo(state, tx, data_home, repo_path, report).await;
                 return Ok(());
             }
             activate_repo(
