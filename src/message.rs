@@ -788,6 +788,10 @@ pub enum MsgClient {
     },
     SetRepo {
         path: String,
+        /// Reselected after a lost connection by a page that had it selected, which may then skip
+        /// checking for upstream changes if a sync found none moments ago.
+        #[serde(default)]
+        resume: bool,
     },
     CloneRepo {
         id: i64,

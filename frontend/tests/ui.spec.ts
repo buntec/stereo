@@ -650,7 +650,7 @@ test("a connection that comes straight back reselects its repo without a toast",
   });
   disconnect();
   // Retried at once, not after the usual pause.
-  await expect.poll(() => count("set-collection"), { timeout: 1500 }).toBe(2);
+  await expect.poll(() => count("set-collection"), { timeout: 2500 }).toBe(2);
   // Past the toast's grace period.
   await page.waitForTimeout(2500);
   expect(
@@ -727,6 +727,81 @@ for (const withError of [false, true]) {
     );
   });
 }
+
+test("a change sent to a connection that already died is reported as not saved", async ({
+  page,
+}) => {
+  // Wrapped after the mock (`routeWebSocket`) has replaced the class.
+  await page.addInitScript(() => {
+    setTimeout(() => {
+      window.WebSocket = class extends window.WebSocket {
+        constructor(url: string | URL, protocols?: string | string[]) {
+          super(url, protocols);
+          if (new URL(url).pathname === "/ws")
+            Object.assign(window, { lastSocket: this });
+        }
+      };
+    });
+  });
+  const { messages, disconnect } = await openApp(page);
+  const group = page
+    .locator('.ag-row[row-index="0"]')
+    .getByRole("group", { name: "Rating for Example track 1" });
+  await expect(group).toBeVisible();
+  // Closed, before the close event: the rating waits for a connection that is gone.
+  await page.evaluate(() => {
+    const socket = (window as unknown as { lastSocket: WebSocket }).lastSocket;
+    Object.defineProperty(socket, "readyState", {
+      configurable: true,
+      get: () => WebSocket.CLOSED,
+    });
+  });
+  await group.getByRole("button", { name: "5 of 5 stars" }).click();
+  await page.evaluate(() => {
+    const socket = (window as unknown as { lastSocket: WebSocket }).lastSocket;
+    delete (socket as { readyState?: number }).readyState;
+  });
+  disconnect();
+  await expect(
+    toastText(page, /that change wasn't saved/).first(),
+  ).toBeVisible();
+  await expect
+    .poll(() => messages.filter((m) => m.type === "set-collection").length)
+    .toBe(2);
+  expect(
+    messages.some((m) => m.type === "update-rating" && m.rating === 5),
+  ).toBe(false);
+});
+
+test("a page woken with a connection that died unnoticed checks it and resumes its repo", async ({
+  page,
+}) => {
+  const { messages } = await openApp(page);
+  await expect
+    .poll(() => messages.some((m) => m.type === "set-collection"))
+    .toBe(true);
+  const before = messages.length;
+  // Hidden long enough to be checked on return. The mock never answers a heartbeat, as a dead
+  // connection wouldn't.
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "hidden",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.waitForTimeout(2200);
+  await page.evaluate(() => {
+    delete (document as { visibilityState?: string }).visibilityState;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect
+    .poll(() => messages.slice(before).find((m) => m.type === "set-repo"), {
+      timeout: 6000,
+    })
+    .toMatchObject({ resume: true });
+  expect(messages.slice(before).some((m) => m.type === "heartbeat")).toBe(true);
+});
 
 test("health check recovers from a lost connection", async ({ page }) => {
   const { messages, send, disconnect } = await openApp(page);

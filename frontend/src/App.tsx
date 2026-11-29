@@ -434,6 +434,43 @@ const notInViewNotification: Action = {
 const PLAYLIST_AUTO_SYNC_INTERVAL_MS = 60 * 60 * 1000;
 /** How often the open tab looks for playlists due for an update. */
 const PLAYLIST_AUTO_SYNC_CHECK_MS = 5 * 60 * 1000;
+/** Messages that change something for the user, who is told if one is dropped for want of a
+ * connection. Others (queries, and background work such as play counts) are dropped quietly. */
+const UNSENT_CHANGES = new Set<ClientMsg["type"]>([
+  "add-tracks",
+  "clone-repo",
+  "connect-beatport-session",
+  "connect-youtube-session",
+  "create-collection",
+  "create-spotify-playlist",
+  "create-youtube-playlist",
+  "create-yt-anon-playlist",
+  "delete-collection",
+  "delete-playlist",
+  "delete-tracks",
+  "disconnect-beatport-session",
+  "disconnect-youtube-session",
+  "edit-playlist",
+  "export-tracks-to-collection",
+  "fixup-track",
+  "fixup-tracks",
+  "import-collection",
+  "import-from",
+  "import-tracks",
+  "rename-collection",
+  "resolve-git-conflict",
+  "retry-git-sync",
+  "save-playlist",
+  "set-git-remote",
+  "set-spotify-session",
+  "unlink-playlist",
+  "update-bpm",
+  "update-rating",
+  "update-track",
+]);
+const UNSENT_CHANGE_MESSAGE =
+  "Not connected to Stereo, so that change wasn't saved. Try again once it reconnects.";
+
 /** How long a lost connection may take to come back before a toast says it's lost. */
 const CONNECTION_LOST_GRACE_MS = 2000;
 
@@ -1266,11 +1303,14 @@ function App() {
   // The repo selected on the current connection. The server forgets it when the socket drops,
   // so it is reset on close and re-sent once the new connection lists its repos.
   const activeRepo = useRef<string | null>(null);
+  // The repo the lost connection had selected, which the next one resumes (`set-repo`'s `resume`).
+  const lostRepo = useRef<string | null>(null);
   // The pending toast for a lost connection, shown unless it comes back first.
   const lostToast = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   const wsOnClose = useCallback(
     (ev: CloseEvent) => {
+      if (activeRepo.current !== null) lostRepo.current = activeRepo.current;
       activeRepo.current = null;
       dispatch({ type: "repos", repos: [] });
       if (pairingCode && ev.code === PAIRING_REJECTED) {
@@ -1321,6 +1361,20 @@ function App() {
   }, [dispatch]);
   useEffect(() => () => clearTimeout(lostToast.current), []);
 
+  // A change the user made while the connection was down, which the new connection's session
+  // couldn't have applied before reselecting the repo and collection.
+  const wsOnDropped = useCallback(
+    (msg: ClientMsg) => {
+      if (!UNSENT_CHANGES.has(msg.type)) return;
+      dispatch({
+        type: "notification",
+        message: UNSENT_CHANGE_MESSAGE,
+        kind: "error",
+      });
+    },
+    [dispatch],
+  );
+
   const {
     sendMsg,
     requestReply,
@@ -1333,6 +1387,7 @@ function App() {
     wsOnError,
     wsOnClose,
     wsOnOpen,
+    wsOnDropped,
   );
 
   const downloadAudio = useCallback(
@@ -1552,7 +1607,9 @@ function App() {
     if (activeRepo.current !== target) {
       activeRepo.current = target;
       dispatch({ type: "clear-playlists" });
-      sendMsg({ type: "set-repo", path: target });
+      const resume = lostRepo.current === target;
+      lostRepo.current = null;
+      sendMsg({ type: "set-repo", path: target, resume });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.repos]);

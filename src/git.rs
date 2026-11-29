@@ -74,8 +74,21 @@ impl RunningSync {
         }
     }
 
+    /// Records `report` now, as `self` is dropped on return: e.g. before the caller releases
+    /// the repo lock, which a selection waiting on it then sees.
     fn finish(mut self, report: &SyncReport) {
         self.outcome = Some(report.clone());
+    }
+}
+
+/// Forgets that `repo` was in step with its remote, e.g. for a sync about to start.
+pub fn forget_in_step(repo: &Path) {
+    if let Some(record) = IN_STEP
+        .lock()
+        .expect("sync record poisoned")
+        .get_mut(&repo_key(repo))
+    {
+        record.in_step = None;
     }
 }
 
@@ -308,13 +321,7 @@ pub async fn set_remote(home: &Path, url: Option<&str>) -> anyhow::Result<()> {
     let lock = repo_lock(home);
     let _guard = lock.lock().await;
     // In step with the old remote says nothing about the new one.
-    if let Some(record) = IN_STEP
-        .lock()
-        .expect("sync record poisoned")
-        .get_mut(&repo_key(home))
-    {
-        record.in_step = None;
-    }
+    forget_in_step(home);
     let existing = get_remote(home).await;
     match (existing.as_deref(), url.filter(|u| !u.is_empty())) {
         (_, None) => {
