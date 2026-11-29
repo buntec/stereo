@@ -636,75 +636,97 @@ test("a connection that comes straight back reselects its repo without a toast",
   const count = (type: string) =>
     messages.filter((message) => message.type === type).length;
   await expect.poll(() => count("set-collection")).toBe(1);
+  // Notes a connection toast appearing at any point, even one dismissed on reconnecting.
+  await page.evaluate(() => {
+    const observer = new MutationObserver(() => {
+      if (document.body.textContent?.includes("Lost the connection"))
+        Object.assign(window, { sawConnectionToast: true });
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+  });
   disconnect();
   // Retried at once, not after the usual pause.
   await expect.poll(() => count("set-collection"), { timeout: 1500 }).toBe(2);
+  // Past the toast's grace period.
   await page.waitForTimeout(2500);
-  await expect(toastText(page, /Lost the connection/)).toHaveCount(0);
+  expect(
+    await page.evaluate(
+      () => (window as { sawConnectionToast?: boolean }).sawConnectionToast,
+    ),
+  ).toBeUndefined();
 });
 
-test("a page woken with a dead connection syncs playlists only once the repo is reselected", async ({
-  page,
-}) => {
-  // Wrapped after the mock (`routeWebSocket`) has replaced the class.
-  await page.addInitScript(() => {
-    setTimeout(() => {
-      window.WebSocket = class extends window.WebSocket {
-        constructor(url: string | URL, protocols?: string | string[]) {
-          super(url, protocols);
-          if (new URL(url).pathname === "/ws")
-            Object.assign(window, { lastSocket: this });
-        }
-      };
+const playlistDueForSync = {
+  id: "p1",
+  name: "Warmup",
+  collection: "/audit/collection.db",
+  filter_model: {},
+  sort_model: [],
+  limit: null,
+  spotify: { playlist_id: "sp1", auto_sync: true },
+  youtube: null,
+  updated_at: 1,
+  spotify_status: null,
+  youtube_status: null,
+};
+
+for (const withError of [false, true]) {
+  test(`a page woken with a dead connection${withError ? " and an error" : ""} syncs playlists only once the repo is reselected`, async ({
+    page,
+  }) => {
+    // Wrapped after the mock (`routeWebSocket`) has replaced the class.
+    await page.addInitScript(() => {
+      setTimeout(() => {
+        window.WebSocket = class extends window.WebSocket {
+          constructor(url: string | URL, protocols?: string | string[]) {
+            super(url, protocols);
+            if (new URL(url).pathname === "/ws")
+              Object.assign(window, { lastSocket: this });
+          }
+        };
+      });
     });
+    const { messages, send, disconnect } = await openApp(page);
+    send({ type: "playlists", playlists: [playlistDueForSync] });
+    await expect
+      .poll(() => messages.some((m) => m.type === "sync-playlist"))
+      .toBe(true);
+    // The playlists' arrival and the auto-sync check can each send one.
+    await page.waitForTimeout(500);
+    const before = messages.length;
+    // A phone unlocked after its connection died: the page comes back before it hears so.
+    await page.evaluate((withError) => {
+      const socket = (window as unknown as { lastSocket: WebSocket })
+        .lastSocket;
+      // Closed, before the close event: as Safari sees a connection that died while locked.
+      Object.defineProperty(socket, "readyState", {
+        configurable: true,
+        get: () => WebSocket.CLOSED,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+      // A failed connection's error event comes before its close event.
+      if (withError) socket.onerror?.(new Event("error"));
+      delete (socket as { readyState?: number }).readyState;
+    }, withError);
+    disconnect();
+    const since = () => messages.slice(before).map((m) => m.type);
+    // Retried at once, also after an error.
+    await expect
+      .poll(() => since().includes("set-repo"), { timeout: 1500 })
+      .toBe(true);
+    // The reselected repo's playlists, still due for a sync.
+    send({ type: "playlists", playlists: [playlistDueForSync] });
+    await expect.poll(() => since().includes("sync-playlist")).toBe(true);
+    // As the server forgets the repo with the connection, a sync before `set-repo` fails.
+    expect(since().indexOf("sync-playlist")).toBeGreaterThan(
+      since().indexOf("set-repo"),
+    );
   });
-  const { messages, send, disconnect } = await openApp(page);
-  send({
-    type: "playlists",
-    playlists: [
-      {
-        id: "p1",
-        name: "Warmup",
-        collection: "/audit/collection.db",
-        filter_model: {},
-        sort_model: [],
-        limit: null,
-        spotify: { playlist_id: "sp1", auto_sync: true },
-        youtube: null,
-        updated_at: 1,
-        spotify_status: null,
-        youtube_status: null,
-      },
-    ],
-  });
-  await expect
-    .poll(() => messages.some((m) => m.type === "sync-playlist"))
-    .toBe(true);
-  // The playlists' arrival and the auto-sync check can each send one.
-  await page.waitForTimeout(500);
-  const before = messages.length;
-  // A phone unlocked after its connection died: the page comes back before it hears so.
-  await page.evaluate(() => {
-    const socket = (window as unknown as { lastSocket: WebSocket }).lastSocket;
-    // Closed, before the close event: as Safari sees a connection that died while locked.
-    Object.defineProperty(socket, "readyState", {
-      configurable: true,
-      get: () => WebSocket.CLOSED,
-    });
-    document.dispatchEvent(new Event("visibilitychange"));
-    delete (socket as { readyState?: number }).readyState;
-  });
-  disconnect();
-  await expect
-    .poll(() => messages.slice(before).some((m) => m.type === "set-collection"))
-    .toBe(true);
-  // As the server forgets the repo with the connection, a sync before `set-repo` fails.
-  const after = messages.slice(before).map((m) => m.type);
-  const syncs = after.flatMap((type, i) =>
-    type === "sync-playlist" ? [i] : [],
-  );
-  expect(syncs.every((i) => i > after.indexOf("set-repo"))).toBe(true);
-});
+}
 
 test("health check recovers from a lost connection", async ({ page }) => {
   const { messages, send, disconnect } = await openApp(page);

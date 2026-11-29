@@ -96,7 +96,10 @@ The CLI provides `version` and macOS launchd commands `install`, `uninstall` and
   changes. Selecting a repo (`SetRepo`) checks for and applies upstream changes before
   its collections are listed, unless a sync found it in step with its remote within an
   hour (`git::in_step_since`), so that a page reconnecting, e.g. after a phone's screen
-  was locked, reopens its collection at once. The client drops messages sent while a lost
+  was locked, reopens its collection at once. A sync under way clears that record, so the
+  selection takes the repo lock and asks again before listing. Scheduled syncs report to
+  every session with the repo (`RepoStatus`), and an update sync's result goes only to a
+  session still on its repo (`repo_sync_task` names it). The client drops messages sent while a lost
   connection is down (`WebSocket.tsx`), as the new session has yet to select a repo.
   The repo lock guards DB writes, commits and merges. A separate network lock
   serializes fetch and push, so background sync can drop the repo lock before waiting

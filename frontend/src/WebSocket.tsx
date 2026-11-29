@@ -67,6 +67,9 @@ export function useWebSocket<TMsgI, TMsgO extends BaseMessage>(
       retryNow = false;
       ws.current = new WebSocket(url, protocols());
       ready.current = false;
+      // Whether this socket ever became ready, which `ready` stops telling once an error event
+      // (which comes before the close) has cleared it.
+      let wasReady = false;
 
       ws.current.onopen = () => {
         logger.info("WebSocket connected");
@@ -105,6 +108,7 @@ export function useWebSocket<TMsgI, TMsgO extends BaseMessage>(
         }
         if (!ready.current) {
           ready.current = true;
+          wasReady = true;
           lost.current = false;
           setIsReady(true);
           onOpen?.();
@@ -128,7 +132,6 @@ export function useWebSocket<TMsgI, TMsgO extends BaseMessage>(
 
       ws.current.onclose = (event: CloseEvent) => {
         logger.info("WebSocket closed: ", event);
-        const wasReady = ready.current;
         // Each connection starts its own heartbeat on open.
         if (heartbeatInterval.current) {
           clearInterval(heartbeatInterval.current);
