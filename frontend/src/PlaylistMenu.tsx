@@ -6,12 +6,8 @@ import {
 } from "@astryxdesign/core/DropdownMenu";
 import { Divider } from "@astryxdesign/core/Divider";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
-import {
-  BookmarkIcon,
-  GearIcon,
-  ListBulletIcon,
-  ResetIcon,
-} from "@radix-ui/react-icons";
+import { BookmarkIcon, GearIcon, ResetIcon } from "@radix-ui/react-icons";
+import { ListMusic } from "lucide-react";
 import { MenuHeading } from "./Menu.tsx";
 import { collectionLabel } from "./CollectionSelector.tsx";
 import type { IPlaylist } from "./Types.tsx";
@@ -79,10 +75,10 @@ function PlaylistMenu({
         // label, the dot takes the icon's place.
         className: isIconOnly ? "status-dot-button" : undefined,
         icon: !hasSyncErrors ? (
-          <ListBulletIcon />
+          <ListMusic size="1em" aria-hidden />
         ) : isIconOnly ? (
           <>
-            <ListBulletIcon />
+            <ListMusic size="1em" aria-hidden />
             {errorDot}
           </>
         ) : (
@@ -105,11 +101,7 @@ function PlaylistMenu({
               if (playlist) onSelect(playlist);
             }}
           >
-            <DropdownMenuRadioItem
-              value={NO_PLAYLIST}
-              label="No playlist"
-              description="All tracks, unfiltered"
-            />
+            <DropdownMenuRadioItem value={NO_PLAYLIST} label="No playlist" />
             {playlists.map((p) => (
               <DropdownMenuRadioItem
                 key={p.id}

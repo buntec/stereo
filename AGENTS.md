@@ -239,7 +239,8 @@ The CLI provides `version` and macOS launchd commands `install`, `uninstall` and
 - **Prefer standard Astryx components.** Before building or restyling a widget,
   run `bunx @astryxdesign/cli@0.7.14 search "<thing>"`. Use `ToggleButton` for an
   on/off control. A custom widget needs a concrete reason, documented where it is
-  built. Icons come from Radix, with Lucide for glyphs Radix lacks.
+  built. Icons come from Radix, with Lucide for glyphs Radix lacks. Lucide's
+  strokes are heavier, so don't mix the two in one row of buttons.
 
 ### Desktop app (`desktop/`)
 

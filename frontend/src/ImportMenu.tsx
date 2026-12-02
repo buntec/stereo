@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { DropdownMenu } from "@astryxdesign/core/DropdownMenu";
-import { DownloadIcon } from "@radix-ui/react-icons";
+import { Download } from "lucide-react";
 import ImportDialog from "./ImportDialog.tsx";
 import ImportJsonDialog from "./ImportJsonDialog.tsx";
 import YouTubePlaylistImportDialog from "./YouTubePlaylistImportDialog.tsx";
@@ -56,7 +56,7 @@ export default function ImportMenu({
         hasChevron={false}
         button={{
           label: "Import tracks",
-          icon: <DownloadIcon />,
+          icon: <Download size="1em" aria-hidden />,
           isIconOnly,
           variant: "ghost",
           tooltip: "Import tracks",
