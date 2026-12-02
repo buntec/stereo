@@ -367,6 +367,9 @@ async function openApp(
     setAudio: (mode: "hold" | "ok" | "fail") => {
       audio = mode;
     },
+    get socket() {
+      return socket;
+    },
     send: (message: unknown) => socket.send(JSON.stringify(message)),
     disconnect: () => socket.close(),
   };
@@ -690,7 +693,8 @@ for (const withError of [false, true]) {
         };
       });
     });
-    const { messages, send, disconnect } = await openApp(page);
+    const app = await openApp(page);
+    const { messages, send } = app;
     send({ type: "playlists", playlists: [playlistDueForSync] });
     await expect
       .poll(() => messages.some((m) => m.type === "sync-playlist"))
@@ -698,6 +702,8 @@ for (const withError of [false, true]) {
     // The playlists' arrival and the auto-sync check can each send one.
     await page.waitForTimeout(500);
     const before = messages.length;
+    // Resuming can open a new socket before the old one reports its close.
+    const oldSocket = app.socket;
     // A phone unlocked after its connection died: the page comes back before it hears so.
     await page.evaluate((withError) => {
       const socket = (window as unknown as { lastSocket: WebSocket })
@@ -712,7 +718,7 @@ for (const withError of [false, true]) {
       if (withError) socket.onerror?.(new Event("error"));
       delete (socket as { readyState?: number }).readyState;
     }, withError);
-    disconnect();
+    await oldSocket.close();
     const since = () => messages.slice(before).map((m) => m.type);
     // Retried at once, also after an error.
     await expect

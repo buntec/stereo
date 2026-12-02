@@ -6,10 +6,12 @@ const thumbnailUrl = (ytId: string, size: string) =>
 
 // Centers the card in the viewport instead of beside its trigger. The card is a
 // popover, which the browser centers with these, once its anchor position is
-// switched off; HoverCard applies `style` after its own position styles.
+// switched off, along with the alignment to it (`place-self`); HoverCard applies
+// `style` after its own position styles.
 const CENTERED: CSSProperties = {
   positionArea: "none",
   positionTryFallbacks: "none",
+  placeSelf: "normal",
   inset: 0,
   margin: "auto",
 };
