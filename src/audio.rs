@@ -104,6 +104,15 @@ pub enum CacheEvent {
     Download(DownloadUpdate),
     /// These tracks are no longer cached.
     Evicted(Vec<String>),
+    /// The cache's size changed, after a download and any evictions it caused.
+    Usage(Usage),
+}
+
+/// How much of its limit the cache's audio files take up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub used_bytes: u64,
+    pub limit_bytes: u64,
 }
 
 /// The cache's state when a session subscribed.
@@ -113,6 +122,7 @@ pub struct Snapshot {
     pub cached: Vec<String>,
     /// The latest update of every download that hasn't finished.
     pub downloads: Vec<DownloadUpdate>,
+    pub usage: Usage,
 }
 
 type Download = Shared<BoxFuture<'static, Result<PathBuf, Arc<str>>>>;
@@ -311,7 +321,25 @@ impl AudioCache {
             tracing::warn!("Can't list the audio cache: {e:#}");
             Vec::new()
         });
-        (Snapshot { cached, downloads }, receiver)
+        let used_bytes = match self.files().await {
+            Ok((_, total)) => total,
+            Err(e) => {
+                tracing::warn!("Can't measure the audio cache: {e:#}");
+                0
+            }
+        };
+        let usage = Usage {
+            used_bytes,
+            limit_bytes: self.limit_bytes,
+        };
+        (
+            Snapshot {
+                cached,
+                downloads,
+                usage,
+            },
+            receiver,
+        )
     }
 
     async fn cached_ids(&self) -> anyhow::Result<Vec<String>> {
@@ -629,8 +657,9 @@ impl AudioCache {
         }
     }
 
-    /// Deletes the least recently played files until the cache fits its limit, keeping `keep`.
-    async fn evict(&self, keep: &Path) -> anyhow::Result<()> {
+    /// The cache's files with when they were last played and their sizes, and their total size.
+    /// Waveforms and unfinished downloads don't count.
+    async fn files(&self) -> anyhow::Result<(Vec<(SystemTime, u64, PathBuf)>, u64)> {
         let mut files = Vec::new();
         let mut total = 0u64;
         let mut entries = tokio::fs::read_dir(&self.dir).await?;
@@ -646,6 +675,13 @@ impl AudioCache {
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             files.push((modified, meta.len(), entry.path()));
         }
+        Ok((files, total))
+    }
+
+    /// Deletes the least recently played files until the cache fits its limit, keeping `keep`,
+    /// and reports its size.
+    async fn evict(&self, keep: &Path) -> anyhow::Result<()> {
+        let (mut files, mut total) = self.files().await?;
         files.sort();
         let mut evicted = Vec::new();
         let mut result = Ok(());
@@ -672,6 +708,10 @@ impl AudioCache {
         if !evicted.is_empty() {
             let _ = self.updates.send(CacheEvent::Evicted(evicted));
         }
+        let _ = self.updates.send(CacheEvent::Usage(Usage {
+            used_bytes: total,
+            limit_bytes: self.limit_bytes,
+        }));
         result
     }
 }
@@ -885,13 +925,18 @@ printf '0123456789' > "$(echo "$out" | sed 's/%(ext)s/m4a/')"
         );
 
         let mut seen = Vec::new();
+        let mut usage = None;
         while let Ok(event) = updates.try_recv() {
-            let CacheEvent::Download(update) = event else {
-                panic!("unexpected {event:?}");
-            };
-            assert_eq!(update.yt_id, "dQw4w9WgXcQ");
-            seen.push((update.status, update.progress));
+            match event {
+                CacheEvent::Download(update) => {
+                    assert_eq!(update.yt_id, "dQw4w9WgXcQ");
+                    seen.push((update.status, update.progress));
+                }
+                CacheEvent::Usage(u) => usage = Some(u.used_bytes),
+                CacheEvent::Evicted(_) => panic!("unexpected {event:?}"),
+            }
         }
+        assert_eq!(usage, Some(10), "the download's size is reported");
         assert_eq!(
             seen,
             [
@@ -1217,7 +1262,13 @@ esac
             updates.try_recv().unwrap(),
             CacheEvent::Evicted(vec!["midmidmidmi".to_string()])
         );
+        let usage = Usage {
+            used_bytes: 20,
+            limit_bytes: 25,
+        };
+        assert_eq!(updates.try_recv().unwrap(), CacheEvent::Usage(usage));
         let (snapshot, _) = cache.subscribe().await;
+        assert_eq!(snapshot.usage, usage);
         let mut cached = snapshot.cached;
         cached.sort();
         assert_eq!(cached, ["newnewnewne", "oldoldoldol"]);

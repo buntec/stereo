@@ -891,7 +891,7 @@ test("column customizations survive crossing the compact breakpoint", async ({
   // Plays first: a wider Title pushes it off-screen.
   await resize("play_count", 70);
   await resize("title", 100);
-  await page.getByRole("button", { name: "View", exact: true }).click();
+  await page.getByRole("button", { name: "Columns", exact: true }).click();
   await page.getByRole("menuitemcheckbox", { name: "Spotify ID" }).click();
   await page.keyboard.press("Escape");
   await expect.poll(async () => (await saved()).hidden).not.toContain("sp_id");
@@ -1410,6 +1410,7 @@ test("the visual effects reset to their defaults", async ({ page }) => {
   for (const field of [
     "backgroundVideo",
     "backgroundPulse",
+    "beatPulse",
     "background",
     "air",
     "discoBall",
@@ -1467,6 +1468,55 @@ test("settings stored with the old defaults have nothing to reset", async ({
   const stored = await storedSettings(page);
   expect(stored).not.toHaveProperty("backgroundVideo");
   expect(stored).not.toHaveProperty("backgroundPulse");
+  expect(stored).not.toHaveProperty("beatPulse");
+  await expect(
+    page.getByRole("slider", { name: "Background pulse" }),
+  ).toHaveAttribute("aria-valuenow", "0");
+});
+
+test("the nav bar shows how full the audio cache is", async ({ page }) => {
+  const { send } = await openApp(page);
+  const meter = page.getByRole("progressbar", { name: "Audio cache" });
+  await expect(meter).toHaveCount(0);
+  send({
+    type: "audio-cache-usage",
+    used_bytes: 3_200_000_000,
+    limit_bytes: 10_000_000_000,
+  });
+  await expect(meter).toHaveAttribute("aria-valuenow", "32");
+  await expect(page.locator(".audio-cache-meter")).toContainText("32%");
+  await page.locator(".audio-cache-meter").hover();
+  await expect(page.getByRole("tooltip")).toContainText("3.2 of 10 GB");
+});
+
+test("a background pulse chosen before it defaulted to off is kept", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    if (localStorage.getItem("stereo_app_settings")) return;
+    localStorage.setItem(
+      "stereo_app_settings",
+      JSON.stringify({
+        appearance: "system",
+        repoPath: "",
+        collectionPath: "",
+        shufflePlay: false,
+        backgroundPulse: 80,
+      }),
+    );
+  });
+  await openApp(page);
+  await page.getByRole("button", { name: "Settings" }).click();
+  await expect(
+    page.getByRole("slider", { name: "Background pulse" }),
+  ).toHaveAttribute("aria-valuenow", "80");
+  // Stored again with the next change.
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Toggle shuffle play" }).click();
+  await expect
+    .poll(async () => (await storedSettings(page)).beatPulse)
+    .toBe(80);
+  expect(await storedSettings(page)).not.toHaveProperty("backgroundPulse");
 });
 
 test("the disco ball fits a short window, which keeps its cord setting", async ({
@@ -1758,7 +1808,7 @@ test("resetting filters and sorting keeps the displayed columns", async ({
   });
   await expect(clear).toHaveCount(0);
 
-  await page.getByRole("button", { name: "View", exact: true }).click();
+  await page.getByRole("button", { name: "Columns", exact: true }).click();
   await page.getByRole("menuitemcheckbox", { name: "Genre" }).click();
   await page.keyboard.press("Escape");
   const genreHeader = page.locator('.ag-header-cell[col-id="genre"]');
@@ -1786,7 +1836,7 @@ test("resetting filters and sorting keeps the displayed columns", async ({
       .getByText("Example track 1", { exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "View", exact: true }),
+    page.getByRole("button", { name: "Columns", exact: true }),
   ).toBeFocused();
   // One page query, for the final view, not one per change (besides the playback
   // queue's refresh, which asks for up to 10000 rows).
@@ -2537,6 +2587,20 @@ test("a search result resumed from the collection plays on in the collection", a
 test("the background pulses with the playing track's beats", async ({
   page,
 }) => {
+  // Off by default.
+  await page.addInitScript(() => {
+    if (localStorage.getItem("stereo_app_settings")) return;
+    localStorage.setItem(
+      "stereo_app_settings",
+      JSON.stringify({
+        appearance: "system",
+        repoPath: "",
+        collectionPath: "",
+        shufflePlay: false,
+        beatPulse: 50,
+      }),
+    );
+  });
   const { send, messages } = await openApp(page, {
     audio: "ok",
     audioSeconds: 240,

@@ -66,11 +66,12 @@ import {
 import {
   PlayIcon,
   PlusIcon,
-  ColumnsIcon,
   HamburgerMenuIcon,
   Pencil1Icon,
   VideoIcon,
 } from "@radix-ui/react-icons";
+
+import { Columns3Cog } from "lucide-react";
 
 import ChangeVideoDialog from "./ChangeVideoDialog.tsx";
 
@@ -971,14 +972,9 @@ type ToggleableColumn = {
 type ColumnsMenuProps = {
   gridRef: React.RefObject<AgGridReact<ITrack> | null>;
   onReset: () => void;
-  isIconOnly?: boolean;
 };
 
-export const ColumnsMenu = ({
-  gridRef,
-  onReset,
-  isIconOnly = false,
-}: ColumnsMenuProps) => {
+export const ColumnsMenu = ({ gridRef, onReset }: ColumnsMenuProps) => {
   const [columns, setColumns] = useState<ToggleableColumn[]>([]);
   const [isOpen, setIsOpen] = useState(false);
 
@@ -1027,12 +1023,12 @@ export const ColumnsMenu = ({
       isMenuOpen={isOpen}
       onOpenChange={handleOpenChange}
       button={{
-        label: "View",
+        label: "Columns",
         className: "columns-menu",
-        icon: <ColumnsIcon />,
-        isIconOnly,
+        icon: <Columns3Cog size="1em" aria-hidden />,
+        isIconOnly: true,
         variant: "ghost",
-        tooltip: "View options",
+        tooltip: "Columns",
       }}
     >
       {columns.map((c) => (

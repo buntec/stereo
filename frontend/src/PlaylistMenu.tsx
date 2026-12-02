@@ -65,6 +65,8 @@ function PlaylistMenu({
       menuWidth={300}
       button={{
         label,
+        // Without a playlist the label adds nothing to the icon and tooltip.
+        isIconOnly: !active,
         variant: "ghost",
         style: { maxWidth: "100%" },
         tooltip,

@@ -99,6 +99,11 @@ pub enum MsgServer {
     AudioEvicted {
         yt_ids: Vec<String>,
     },
+    /// How full the audio cache is, sent on connect and after each download.
+    AudioCacheUsage {
+        used_bytes: u64,
+        limit_bytes: u64,
+    },
     /// Reply to `GetWaveform`: loudness values (0–255) evenly spread over the track, its beats
     /// as `[milliseconds, strength (0–255)]` and the tempo they keep (`None` without enough beats);
     /// all `None` if the track isn't downloaded or its audio can't be decoded.

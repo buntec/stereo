@@ -15,8 +15,10 @@ import type {
   DiscoBallSettings,
 } from "./Types.tsx";
 
-/** How strongly the background pulses with the beats by default, in %. */
-export const DEFAULT_BACKGROUND_PULSE = 50;
+/** How strongly the background pulses with the beats by default, in %: not at all. */
+export const DEFAULT_BACKGROUND_PULSE = 0;
+/** The pulse's earlier default, stored in many installs' settings without being chosen. */
+export const LEGACY_BACKGROUND_PULSE = 50;
 
 type SettingsMenuProps = {
   /** Whether the background artwork is shown at all. */

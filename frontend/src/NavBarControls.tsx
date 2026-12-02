@@ -16,6 +16,7 @@ import SettingsMenu from "./SettingsMenu.tsx";
 import TailscaleButton from "./TailscaleButton.tsx";
 import HealthCheckButton from "./HealthCheckButton.tsx";
 import UpdateIndicator from "./UpdateIndicator.tsx";
+import AudioCacheMeter from "./AudioCacheMeter.tsx";
 import BeatportSessionDialog from "./BeatportSessionDialog.tsx";
 import YouTubeSessionDialog from "./YouTubeSessionDialog.tsx";
 import { inDesktopApp } from "./Utils.tsx";
@@ -230,6 +231,7 @@ function NavBarControls({
     <>
       <HStack vAlign="center" gap={isCompact ? 1 : 2}>
         {version && !isCompact && versionText}
+        <AudioCacheMeter isCompact={isCompact} />
         <HStack vAlign="center">
           <AccountButton
             label="YouTube"

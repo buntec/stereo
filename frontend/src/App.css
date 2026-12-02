@@ -138,6 +138,12 @@
   pointer-events: none;
 }
 
+/* The nav bar's audio cache meter (AudioCacheMeter.tsx): a short bar, as
+   ProgressBar fills its container. */
+.audio-cache-meter-bar {
+  inline-size: var(--spacing-12);
+}
+
 /* The Tailscale button's QR code: black on white in both themes, as many scanners reject
    inverted codes (see TailscaleButton.tsx). */
 .tailscale-qr {

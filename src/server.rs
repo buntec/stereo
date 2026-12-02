@@ -198,6 +198,10 @@ async fn forward_audio_cache(
         progress: update.progress,
         error: update.error.map(|e| e.to_string()),
     };
+    let usage = |usage: audio::Usage| MsgServer::AudioCacheUsage {
+        used_bytes: usage.used_bytes,
+        limit_bytes: usage.limit_bytes,
+    };
     loop {
         let cached = MsgServer::AudioCached {
             yt_ids: snapshot.cached,
@@ -210,10 +214,14 @@ async fn forward_audio_cache(
                 return;
             }
         }
+        if server_tx.send(usage(snapshot.usage)).await.is_err() {
+            return;
+        }
         loop {
             let message = match updates.recv().await {
                 Ok(audio::CacheEvent::Download(update)) => download(update),
                 Ok(audio::CacheEvent::Evicted(yt_ids)) => MsgServer::AudioEvicted { yt_ids },
+                Ok(audio::CacheEvent::Usage(u)) => usage(u),
                 // Unlikely with the channel's capacity.
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     tracing::warn!("Missed {missed} audio cache updates, resending its state");
