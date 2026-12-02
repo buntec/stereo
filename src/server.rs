@@ -214,8 +214,10 @@ async fn forward_audio_cache(
                 return;
             }
         }
-        if server_tx.send(usage(snapshot.usage)).await.is_err() {
-            return;
+        if let Some(snapshot_usage) = snapshot.usage {
+            if server_tx.send(usage(snapshot_usage)).await.is_err() {
+                return;
+            }
         }
         loop {
             let message = match updates.recv().await {

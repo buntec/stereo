@@ -122,7 +122,8 @@ pub struct Snapshot {
     pub cached: Vec<String>,
     /// The latest update of every download that hasn't finished.
     pub downloads: Vec<DownloadUpdate>,
-    pub usage: Usage,
+    /// `None` if the cache couldn't be measured.
+    pub usage: Option<Usage>,
 }
 
 type Download = Shared<BoxFuture<'static, Result<PathBuf, Arc<str>>>>;
@@ -135,8 +136,8 @@ pub struct AudioCache {
     downloads: Semaphore,
     waveforms: Semaphore,
     in_flight: Mutex<HashMap<String, Download>>,
-    /// Held while the cache is measured or evicted from, so that downloads finishing together
-    /// don't evict the same files and report their sizes in order.
+    /// Held while evicting, so that downloads finishing together don't evict the same files and
+    /// report the cache's size in order.
     scan: AsyncMutex<()>,
     /// Recent failures, with when they expire.
     failures: Mutex<HashMap<String, (Instant, Arc<str>)>>,
@@ -321,21 +322,26 @@ impl AudioCache {
         // Subscribe first so no change falls between the snapshot and the receiver.
         let receiver = self.updates.subscribe();
         let downloads = self.active.lock().unwrap().values().cloned().collect();
-        let (files, used_bytes) = {
-            let _scan = self.scan.lock().await;
-            self.files().await.unwrap_or_else(|e| {
-                tracing::warn!("Can't list the audio cache: {e:#}");
-                (Vec::new(), 0)
-            })
-        };
-        let cached = files
-            .iter()
-            .filter_map(|(_, _, path)| cached_id(path))
-            .map(str::to_string)
-            .collect();
-        let usage = Usage {
-            used_bytes,
-            limit_bytes: self.limit_bytes,
+        // Without the scan lock, which an eviction holds through its deletes: a connecting
+        // session shouldn't wait for it. A file it deletes meanwhile is skipped or counted, and
+        // the eviction's own report follows.
+        let files = self.files().await.inspect_err(|e| {
+            tracing::warn!("Can't list the audio cache: {e:#}");
+        });
+        let (cached, usage) = match files {
+            Ok((files, used_bytes)) => (
+                files
+                    .iter()
+                    .filter_map(|(_, _, path)| cached_id(path))
+                    .map(str::to_string)
+                    .collect(),
+                Some(Usage {
+                    used_bytes,
+                    limit_bytes: self.limit_bytes,
+                }),
+            ),
+            // Not reported as empty, which it may well not be.
+            Err(_) => (Vec::new(), None),
         };
         (
             Snapshot {
@@ -662,7 +668,11 @@ impl AudioCache {
                 Ok(meta) => meta,
                 // Evicted meanwhile, by another process sharing the cache.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
+                // One odd entry shouldn't hide every other file.
+                Err(e) => {
+                    tracing::warn!("Can't read {}: {e}", entry.path().display());
+                    continue;
+                }
             };
             if !meta.is_file() {
                 continue;
@@ -1322,7 +1332,7 @@ esac
         };
         assert_eq!(updates.try_recv().unwrap(), CacheEvent::Usage(usage));
         let (snapshot, _) = cache.subscribe().await;
-        assert_eq!(snapshot.usage, usage);
+        assert_eq!(snapshot.usage, Some(usage));
         let mut cached = snapshot.cached;
         cached.sort();
         assert_eq!(cached, ["newnewnewne", "oldoldoldol"]);

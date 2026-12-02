@@ -5,6 +5,7 @@ import {
   SegmentedControlItem,
 } from "@astryxdesign/core/SegmentedControl";
 import { HStack } from "@astryxdesign/core/Stack";
+import { useMediaQuery } from "@astryxdesign/core/hooks";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
 import { DesktopIcon, MoonIcon, SunIcon } from "@radix-ui/react-icons";
@@ -17,6 +18,7 @@ import TailscaleButton from "./TailscaleButton.tsx";
 import HealthCheckButton from "./HealthCheckButton.tsx";
 import UpdateIndicator from "./UpdateIndicator.tsx";
 import AudioCacheMeter from "./AudioCacheMeter.tsx";
+import { useAudioCacheUsage } from "./AudioCache.ts";
 import BeatportSessionDialog from "./BeatportSessionDialog.tsx";
 import YouTubeSessionDialog from "./YouTubeSessionDialog.tsx";
 import { inDesktopApp } from "./Utils.tsx";
@@ -152,6 +154,13 @@ function NavBarControls({
   // Remount the account dialogs on every opening so they start from clean
   // inputs.
   const [dialogKey, setDialogKey] = useState(0);
+  // The header's row fits the cache meter from about 1050px (at 990px it fits
+  // without it); narrower, the meter is in the settings, as on phones.
+  const roomy = useMediaQuery("(min-width: 66rem)");
+  const meterInNavBar = !isCompact && roomy;
+  const cacheUsage = useAudioCacheUsage();
+  const meterInSettings =
+    !meterInNavBar && cacheUsage !== undefined && cacheUsage.limitBytes > 0;
 
   const refreshSpotifySession = () =>
     requestReply({ type: "get-spotify-session" }, (r) => {
@@ -231,7 +240,7 @@ function NavBarControls({
     <>
       <HStack vAlign="center" gap={isCompact ? 1 : 2}>
         {version && !isCompact && versionText}
-        {!isCompact && <AudioCacheMeter />}
+        {meterInNavBar && <AudioCacheMeter />}
         <HStack vAlign="center">
           <AccountButton
             label="YouTube"
@@ -274,10 +283,10 @@ function NavBarControls({
           resetVisualEffects={resetVisualEffects}
           header={isCompact ? appearanceControl : undefined}
           footer={
-            isCompact ? (
+            (isCompact && version) || meterInSettings ? (
               <HStack vAlign="center" justify="between" gap={2}>
-                {version && versionText}
-                <AudioCacheMeter />
+                {isCompact && version && versionText}
+                {meterInSettings && <AudioCacheMeter />}
               </HStack>
             ) : undefined
           }

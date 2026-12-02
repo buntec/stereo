@@ -39,7 +39,9 @@ function AudioCacheMeter() {
             label={`Audio cache, ${used}`}
             isLabelHidden
             value={percent}
-            variant={percent >= 95 ? "warning" : "neutral"}
+            // A full cache is normal: it makes room by evicting. Only one
+            // over its limit, held there by the track it keeps, is unusual.
+            variant={usage.usedBytes > usage.limitBytes ? "warning" : "neutral"}
           />
         </StackItem>
         <Text type="supporting" color="secondary">
