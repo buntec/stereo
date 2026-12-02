@@ -1476,7 +1476,7 @@ test("settings stored with the old defaults have nothing to reset", async ({
 
 test("the nav bar shows how full the audio cache is", async ({ page }) => {
   const { send } = await openApp(page);
-  const meter = page.getByRole("progressbar", { name: "Audio cache" });
+  const meter = page.getByRole("progressbar", { name: /^Audio cache/ });
   await expect(meter).toHaveCount(0);
   send({
     type: "audio-cache-usage",
@@ -1484,9 +1484,73 @@ test("the nav bar shows how full the audio cache is", async ({ page }) => {
     limit_bytes: 10_000_000_000,
   });
   await expect(meter).toHaveAttribute("aria-valuenow", "32");
+  // In the page's locale, which may use a decimal comma.
+  await expect(meter).toHaveAccessibleName(/3[.,]2 GB of 10 GB used/);
   await expect(page.locator(".audio-cache-meter")).toContainText("32%");
-  await page.locator(".audio-cache-meter").hover();
-  await expect(page.getByRole("tooltip")).toContainText("3.2 of 10 GB");
+  // Keyboard users get the tooltip too.
+  await page.locator(".audio-cache-meter").focus();
+  await expect(page.getByRole("tooltip")).toContainText(
+    /3[.,]2 GB of 10 GB used/,
+  );
+  // A cache of less than a tenth of a GB isn't "0 GB".
+  send({
+    type: "audio-cache-usage",
+    used_bytes: 42_000_000,
+    limit_bytes: 10_000_000_000,
+  });
+  await expect(meter).toHaveAccessibleName(/42 MB of 10 GB used/);
+  // A reconnect keeps it until the new usage arrives.
+  send({
+    type: "backend-info",
+    version: "test",
+    home_dir: "/home/test",
+    audio_key: "test-key",
+  });
+  await expect(meter).toBeVisible();
+});
+
+test("on a phone the audio cache meter is in the settings", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  const { send } = await openApp(page);
+  send({
+    type: "audio-cache-usage",
+    used_bytes: 3_200_000_000,
+    limit_bytes: 10_000_000_000,
+  });
+  const meter = page.getByRole("progressbar", { name: /^Audio cache/ });
+  await page.getByRole("button", { name: "Settings" }).click();
+  await expect(meter).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(meter).toHaveCount(0);
+});
+
+test("the icon-only playlist menu marks a failed sync on its icon", async ({
+  page,
+}) => {
+  const { send } = await openApp(page);
+  send({
+    type: "playlists",
+    playlists: [
+      {
+        id: "p1",
+        name: "Warmup",
+        collection: "/audit/collection.db",
+        filter_model: {},
+        sort_model: [],
+        limit: null,
+        spotify: { auto_sync: true, playlist_id: "sp1" },
+        youtube: null,
+        updated_at: 1,
+        spotify_status: { url: null, synced_at: null, error: "Forbidden" },
+        youtube_status: null,
+      },
+    ],
+  });
+  const button = page.getByRole("button", { name: "Playlists", exact: true });
+  await expect(button.locator(".astryx-status-dot")).toBeVisible();
+  await expect(button.locator("svg").first()).toBeVisible();
 });
 
 test("a background pulse chosen before it defaulted to off is kept", async ({
@@ -2217,8 +2281,13 @@ test("the speakers' clearance doesn't wrap the header where it would fit", async
   expect(await oneRow()).toBe(true);
   expect(await stackToMenu()).toBe(8);
   // From it, the clearance fits even with the widest sync status beside the
-  // Tailscale button.
-  await page.setViewportSize({ width: 1280, height: 800 });
+  // Tailscale button and the audio cache meter.
+  await page.setViewportSize({ width: 1360, height: 800 });
+  send({
+    type: "audio-cache-usage",
+    used_bytes: 3_200_000_000,
+    limit_bytes: 10_000_000_000,
+  });
   send({
     type: "tailscale",
     status: { state: "serving", url: "https://stereo.example.ts.net" },

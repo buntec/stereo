@@ -231,7 +231,7 @@ function NavBarControls({
     <>
       <HStack vAlign="center" gap={isCompact ? 1 : 2}>
         {version && !isCompact && versionText}
-        <AudioCacheMeter isCompact={isCompact} />
+        {!isCompact && <AudioCacheMeter />}
         <HStack vAlign="center">
           <AccountButton
             label="YouTube"
@@ -273,7 +273,14 @@ function NavBarControls({
           hasVisualOverrides={hasVisualOverrides}
           resetVisualEffects={resetVisualEffects}
           header={isCompact ? appearanceControl : undefined}
-          footer={isCompact && version ? versionText : undefined}
+          footer={
+            isCompact ? (
+              <HStack vAlign="center" justify="between" gap={2}>
+                {version && versionText}
+                <AudioCacheMeter />
+              </HStack>
+            ) : undefined
+          }
         />
       </HStack>
 

@@ -3679,7 +3679,6 @@ function App() {
                           </>
                         )}
                         <ExportDropDown
-                          isIconOnly
                           selectionCount={trackSelection.selectionCount}
                           collections={state.collections ?? []}
                           exportToCollection={exportSelectedTracksToCollection}

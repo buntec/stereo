@@ -56,7 +56,9 @@ class AudioCacheStore {
         // A new connection: the backend sends what is cached next (unless it
         // has no audio downloads at all).
         this.tracks.clear();
-        this.usage = undefined;
+        // Kept across a reconnect, until the new usage arrives, so the meter
+        // doesn't blink out; gone with the backend's audio downloads.
+        if (!msg.audio_key) this.usage = undefined;
         break;
       case "audio-cache-usage":
         this.usage = {

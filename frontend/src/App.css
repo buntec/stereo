@@ -59,10 +59,10 @@
    toolbar starts where the collection menu does. Only the air reaches the controls.
    That takes 32px more in the header's row, so it starts where the row still fits
    with the widest sync status shown, "Authentication required" with its retry,
-   beside the Tailscale button (wrapping at about 1195px then, 1227px with the
-   clearance); on narrower screens the stacks run under the frosted controls
-   instead. */
-@media (min-width: 80rem) {
+   beside the Tailscale button and the audio cache meter (wrapping at about
+   1310px then, 1340px with the clearance); on narrower screens the stacks run
+   under the frosted controls instead. */
+@media (min-width: 85rem) {
   .stereo-app {
     --speaker-stack-clearance: var(--spacing-4);
   }
@@ -129,8 +129,10 @@
 }
 
 /* Account buttons in the nav bar: a monochrome icon with a StatusDot in the
-   button's bottom-right corner (see AccountButton in NavBarControls.tsx). */
-.account-button .astryx-status-dot {
+   button's bottom-right corner (see AccountButton in NavBarControls.tsx), as on
+   the icon-only playlist menu (PlaylistMenu.tsx). */
+.account-button .astryx-status-dot,
+.status-dot-button .astryx-status-dot {
   position: absolute;
   inset-block-end: var(--spacing-1);
   inset-inline-end: var(--spacing-1);
