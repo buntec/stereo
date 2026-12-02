@@ -82,8 +82,8 @@ opt-level = 3
 opt-level = 3
 
 [dev-dependencies]
-# WebSocket client for end-to-end session tests (the version axum already uses).
-tokio-tungstenite = "0.29"
+# WebSocket client for end-to-end session tests.
+tokio-tungstenite = "0.30"
 
 [patch.crates-io]
 # rookie depends on libesedb (LGPL) on Windows for Internet Explorer's cookie store.
