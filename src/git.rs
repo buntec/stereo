@@ -246,7 +246,7 @@ async fn author(repo: &Path) -> Result<(String, String), GitFailure> {
             id
         }
     };
-    let host: String = whoami::fallible::hostname()
+    let host: String = whoami::hostname()
         .unwrap_or_default()
         .chars()
         .filter(|c| !matches!(c, '<' | '>' | '\n' | '\r'))
