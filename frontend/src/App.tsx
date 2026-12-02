@@ -3578,7 +3578,7 @@ function App() {
                   >
                     {isSearchGridActive ? (
                       <>
-                        <Text type="supporting">
+                        <Text type="label" hasTabularNumbers>
                           {state.search_results?.length ?? 0} results ·{" "}
                           {state.search_results_selection?.length ?? 0} selected
                         </Text>
@@ -3628,7 +3628,7 @@ function App() {
                             onManage={() => setPlaylistsOpen(true)}
                           />
                         )}
-                        <Text type="supporting">
+                        <Text type="label" hasTabularNumbers>
                           {visibleTrackCount}
                           {filteredRowCount !== undefined &&
                           state.collection &&
@@ -3657,7 +3657,7 @@ function App() {
                         )}
                         {trackSelection.selectionCount > 0 && (
                           <>
-                            <Text type="supporting" weight="bold">
+                            <Text type="label" hasTabularNumbers>
                               {trackSelection.selectionCount} selected
                             </Text>
                             <Button

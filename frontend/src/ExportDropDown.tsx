@@ -1,5 +1,5 @@
 import { DropdownMenu } from "@astryxdesign/core/DropdownMenu";
-import { Share2Icon } from "@radix-ui/react-icons";
+import { Share } from "lucide-react";
 import { collectionLabel } from "./CollectionSelector.tsx";
 import type { ICollection } from "./Types.tsx";
 
@@ -37,7 +37,7 @@ function ExportDropDown({
       hasChevron={false}
       button={{
         label: "Export tracks",
-        icon: <Share2Icon />,
+        icon: <Share size="1em" aria-hidden />,
         isIconOnly: true,
         variant: "ghost",
         tooltip: "Export tracks",
