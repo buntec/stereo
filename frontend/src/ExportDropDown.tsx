@@ -15,7 +15,6 @@ type ExportDropDownProps = {
   exportAllToSpotifyPlaylist: () => void;
   exportSelectionToJson: () => void;
   exportAllToJson: () => void;
-  isIconOnly?: boolean;
 };
 
 function ExportDropDown({
@@ -30,7 +29,6 @@ function ExportDropDown({
   exportAllToSpotifyPlaylist,
   exportSelectionToJson,
   exportAllToJson,
-  isIconOnly = false,
 }: ExportDropDownProps) {
   const hasSelection = selectionCount > 0;
 
@@ -40,7 +38,7 @@ function ExportDropDown({
       button={{
         label: "Export tracks",
         icon: <Share2Icon />,
-        isIconOnly,
+        isIconOnly: true,
         variant: "ghost",
         tooltip: "Export tracks",
       }}

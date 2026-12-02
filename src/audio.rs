@@ -40,7 +40,7 @@ use futures::{
 use serde::Deserialize;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    sync::{broadcast, Semaphore},
+    sync::{broadcast, Mutex as AsyncMutex, Semaphore},
 };
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
@@ -104,6 +104,15 @@ pub enum CacheEvent {
     Download(DownloadUpdate),
     /// These tracks are no longer cached.
     Evicted(Vec<String>),
+    /// The cache's size changed, after a download and any evictions it caused.
+    Usage(Usage),
+}
+
+/// How much of its limit the cache's audio files take up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub used_bytes: u64,
+    pub limit_bytes: u64,
 }
 
 /// The cache's state when a session subscribed.
@@ -113,6 +122,8 @@ pub struct Snapshot {
     pub cached: Vec<String>,
     /// The latest update of every download that hasn't finished.
     pub downloads: Vec<DownloadUpdate>,
+    /// `None` if the cache couldn't be measured.
+    pub usage: Option<Usage>,
 }
 
 type Download = Shared<BoxFuture<'static, Result<PathBuf, Arc<str>>>>;
@@ -125,6 +136,9 @@ pub struct AudioCache {
     downloads: Semaphore,
     waveforms: Semaphore,
     in_flight: Mutex<HashMap<String, Download>>,
+    /// Held while evicting, so that downloads finishing together don't evict the same files and
+    /// report the cache's size in order.
+    scan: AsyncMutex<()>,
     /// Recent failures, with when they expire.
     failures: Mutex<HashMap<String, (Instant, Arc<str>)>>,
     /// The latest update of every download that hasn't finished, for sessions that connect later.
@@ -296,6 +310,7 @@ impl AudioCache {
             downloads: Semaphore::new(MAX_CONCURRENT_DOWNLOADS),
             waveforms: Semaphore::new(MAX_CONCURRENT_WAVEFORMS),
             in_flight: Mutex::new(HashMap::new()),
+            scan: AsyncMutex::new(()),
             failures: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
             updates: broadcast::channel(1024).0,
@@ -307,25 +322,35 @@ impl AudioCache {
         // Subscribe first so no change falls between the snapshot and the receiver.
         let receiver = self.updates.subscribe();
         let downloads = self.active.lock().unwrap().values().cloned().collect();
-        let cached = self.cached_ids().await.unwrap_or_else(|e| {
+        // Without the scan lock, which an eviction holds through its deletes: a connecting
+        // session shouldn't wait for it. A file it deletes meanwhile is skipped or counted, and
+        // the eviction's own report follows.
+        let files = self.files().await.inspect_err(|e| {
             tracing::warn!("Can't list the audio cache: {e:#}");
-            Vec::new()
         });
-        (Snapshot { cached, downloads }, receiver)
-    }
-
-    async fn cached_ids(&self) -> anyhow::Result<Vec<String>> {
-        let mut ids = Vec::new();
-        let mut entries = tokio::fs::read_dir(&self.dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            if is_valid_id(id) && AUDIO_TYPES.iter().any(|(e, _)| *e == ext) {
-                ids.push(id.to_string());
-            }
-        }
-        Ok(ids)
+        let (cached, usage) = match files {
+            Ok((files, used_bytes)) => (
+                files
+                    .iter()
+                    .filter_map(|(_, _, path)| cached_id(path))
+                    .map(str::to_string)
+                    .collect(),
+                Some(Usage {
+                    used_bytes,
+                    limit_bytes: self.limit_bytes,
+                }),
+            ),
+            // Not reported as empty, which it may well not be.
+            Err(_) => (Vec::new(), None),
+        };
+        (
+            Snapshot {
+                cached,
+                downloads,
+                usage,
+            },
+            receiver,
+        )
     }
 
     fn report(
@@ -629,8 +654,9 @@ impl AudioCache {
         }
     }
 
-    /// Deletes the least recently played files until the cache fits its limit, keeping `keep`.
-    async fn evict(&self, keep: &Path) -> anyhow::Result<()> {
+    /// The cache's files with when they were last played and their sizes, and their total size.
+    /// Waveforms and unfinished downloads don't count.
+    async fn files(&self) -> anyhow::Result<(Vec<(SystemTime, u64, PathBuf)>, u64)> {
         let mut files = Vec::new();
         let mut total = 0u64;
         let mut entries = tokio::fs::read_dir(&self.dir).await?;
@@ -638,7 +664,16 @@ impl AudioCache {
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let meta = entry.metadata().await?;
+            let meta = match entry.metadata().await {
+                Ok(meta) => meta,
+                // Evicted meanwhile, by another process sharing the cache.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                // One odd entry shouldn't hide every other file.
+                Err(e) => {
+                    tracing::warn!("Can't read {}: {e}", entry.path().display());
+                    continue;
+                }
+            };
             if !meta.is_file() {
                 continue;
             }
@@ -646,6 +681,14 @@ impl AudioCache {
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             files.push((modified, meta.len(), entry.path()));
         }
+        Ok((files, total))
+    }
+
+    /// Deletes the least recently played files until the cache fits its limit, keeping `keep`,
+    /// and reports its size.
+    async fn evict(&self, keep: &Path) -> anyhow::Result<()> {
+        let _scan = self.scan.lock().await;
+        let (mut files, mut total) = self.files().await?;
         files.sort();
         let mut evicted = Vec::new();
         let mut result = Ok(());
@@ -657,9 +700,14 @@ impl AudioCache {
                 continue;
             }
             // A file that is being served stays readable until it is closed.
-            if let Err(e) = tokio::fs::remove_file(&path).await {
-                result = Err(e.into());
-                break;
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {}
+                // Another process sharing the cache evicted it first.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    result = Err(e.into());
+                    break;
+                }
             }
             total -= len;
             tracing::debug!("Evicted {} from the audio cache", path.display());
@@ -672,8 +720,22 @@ impl AudioCache {
         if !evicted.is_empty() {
             let _ = self.updates.send(CacheEvent::Evicted(evicted));
         }
+        // Not after a failure, which leaves the size unknown.
+        if result.is_ok() {
+            let _ = self.updates.send(CacheEvent::Usage(Usage {
+                used_bytes: total,
+                limit_bytes: self.limit_bytes,
+            }));
+        }
         result
     }
+}
+
+/// The id of the track whose audio is at `path`, if it's a cached audio file.
+fn cached_id(path: &Path) -> Option<&str> {
+    let ext = path.extension()?.to_str()?;
+    let id = path.file_stem()?.to_str()?;
+    (is_valid_id(id) && AUDIO_TYPES.iter().any(|(e, _)| *e == ext)).then_some(id)
 }
 
 /// Takes a shared lock on the cache dir, first deleting the leftovers of downloads interrupted by
@@ -885,13 +947,18 @@ printf '0123456789' > "$(echo "$out" | sed 's/%(ext)s/m4a/')"
         );
 
         let mut seen = Vec::new();
+        let mut usage = None;
         while let Ok(event) = updates.try_recv() {
-            let CacheEvent::Download(update) = event else {
-                panic!("unexpected {event:?}");
-            };
-            assert_eq!(update.yt_id, "dQw4w9WgXcQ");
-            seen.push((update.status, update.progress));
+            match event {
+                CacheEvent::Download(update) => {
+                    assert_eq!(update.yt_id, "dQw4w9WgXcQ");
+                    seen.push((update.status, update.progress));
+                }
+                CacheEvent::Usage(u) => usage = Some(u.used_bytes),
+                CacheEvent::Evicted(_) => panic!("unexpected {event:?}"),
+            }
         }
+        assert_eq!(usage, Some(10), "the download's size is reported");
         assert_eq!(
             seen,
             [
@@ -1173,6 +1240,48 @@ esac
     }
 
     #[tokio::test]
+    async fn downloads_finishing_together_evict_once_and_report_sizes_in_order() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = AudioCache::new(cache_dir.path().to_path_buf(), 25, "false".into())
+            .await
+            .unwrap();
+        let (_, mut updates) = cache.subscribe().await;
+        let now = SystemTime::now();
+        for (i, id) in ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd"]
+            .iter()
+            .enumerate()
+        {
+            let path = cache_dir.path().join(format!("{id}.m4a"));
+            std::fs::write(&path, [0u8; 10]).unwrap();
+            std::fs::File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(100 - 10 * i as u64))
+                .unwrap();
+        }
+        let (c, d) = (
+            cache_dir.path().join("ccccccccccc.m4a"),
+            cache_dir.path().join("ddddddddddd.m4a"),
+        );
+        let (a, b) = tokio::join!(cache.evict(&c), cache.evict(&d));
+        a.unwrap();
+        b.unwrap();
+        let mut evicted = Vec::new();
+        let mut sizes = Vec::new();
+        while let Ok(event) = updates.try_recv() {
+            match event {
+                CacheEvent::Evicted(ids) => evicted.extend(ids),
+                CacheEvent::Usage(usage) => sizes.push(usage.used_bytes),
+                CacheEvent::Download(_) => panic!("unexpected {event:?}"),
+            }
+        }
+        evicted.sort();
+        assert_eq!(evicted, ["aaaaaaaaaaa", "bbbbbbbbbbb"]);
+        assert_eq!(sizes, [20, 20], "each eviction saw the other's result");
+    }
+
+    #[tokio::test]
     async fn evicts_least_recently_played_files() {
         let cache_dir = tempfile::tempdir().unwrap();
         let cache = AudioCache::new(cache_dir.path().to_path_buf(), 25, "false".into())
@@ -1217,7 +1326,13 @@ esac
             updates.try_recv().unwrap(),
             CacheEvent::Evicted(vec!["midmidmidmi".to_string()])
         );
+        let usage = Usage {
+            used_bytes: 20,
+            limit_bytes: 25,
+        };
+        assert_eq!(updates.try_recv().unwrap(), CacheEvent::Usage(usage));
         let (snapshot, _) = cache.subscribe().await;
+        assert_eq!(snapshot.usage, Some(usage));
         let mut cached = snapshot.cached;
         cached.sort();
         assert_eq!(cached, ["newnewnewne", "oldoldoldol"]);

@@ -9,6 +9,9 @@ export type TrackAudio = {
   download?: AudioDownload;
 };
 
+/** How much of its size limit the backend's audio cache takes up. */
+export type AudioCacheUsage = { usedBytes: number; limitBytes: number };
+
 const UNKNOWN: TrackAudio = { cached: false };
 const CACHED: TrackAudio = { cached: true };
 
@@ -22,9 +25,13 @@ const CACHED: TrackAudio = { cached: true };
 class AudioCacheStore {
   private tracks = new Map<string, TrackAudio>();
   private listeners = new Set<() => void>();
+  /** Unknown until the backend reports it, and without audio downloads. */
+  private usage: AudioCacheUsage | undefined;
 
   get = (id: string | undefined): TrackAudio =>
     (id && this.tracks.get(id)) || UNKNOWN;
+
+  getUsage = (): AudioCacheUsage | undefined => this.usage;
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -49,6 +56,15 @@ class AudioCacheStore {
         // A new connection: the backend sends what is cached next (unless it
         // has no audio downloads at all).
         this.tracks.clear();
+        // Kept across a reconnect, until the new usage arrives, so the meter
+        // doesn't blink out; gone with the backend's audio downloads.
+        if (!msg.audio_key) this.usage = undefined;
+        break;
+      case "audio-cache-usage":
+        this.usage = {
+          usedBytes: msg.used_bytes,
+          limitBytes: msg.limit_bytes,
+        };
         break;
       case "audio-cached":
         this.tracks.clear();
@@ -85,6 +101,10 @@ export const audioCache = new AudioCacheStore();
 /** The audio state of track `id`, re-rendering when it changes. */
 export const useTrackAudio = (id: string | undefined): TrackAudio =>
   useSyncExternalStore(audioCache.subscribe, () => audioCache.get(id));
+
+/** How full the audio cache is, re-rendering when that changes. */
+export const useAudioCacheUsage = (): AudioCacheUsage | undefined =>
+  useSyncExternalStore(audioCache.subscribe, audioCache.getUsage);
 
 /** Short labels of a download's state, e.g. next to the playing track's waveform. */
 export const downloadStatusLabels: Record<AudioDownload["status"], string> = {

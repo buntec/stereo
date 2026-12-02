@@ -28,7 +28,7 @@ import {
   PauseIcon,
   TrackPreviousIcon,
 } from "@radix-ui/react-icons";
-import { FunnelX } from "lucide-react";
+import { FunnelX, ListChecks, ListX } from "lucide-react";
 
 import { Theme } from "@astryxdesign/core/theme";
 import { stereoTheme } from "./theme";
@@ -132,7 +132,10 @@ import SpotifyPlaylistDialog, {
 } from "./SpotifyPlaylistDialog.tsx";
 import AddTracksDialog from "./AddTracksDialog.tsx";
 import NavBarControls from "./NavBarControls.tsx";
-import { DEFAULT_BACKGROUND_PULSE } from "./SettingsMenu.tsx";
+import {
+  DEFAULT_BACKGROUND_PULSE,
+  LEGACY_BACKGROUND_PULSE,
+} from "./SettingsMenu.tsx";
 import SpeakerStack from "./SpeakerStack.tsx";
 import DiscoBall from "./DiscoBall.tsx";
 import Notification from "./Notification.tsx";
@@ -252,7 +255,9 @@ const defaultSettings: Settings = {
 
 /**
  * Earlier versions stored the background's visibility and pulse in every
- * install's settings, set to their defaults: those aren't overrides.
+ * install's settings, set to their defaults: those aren't overrides. The pulse
+ * moved to `beatPulse` when it came to default to off, so that its old default
+ * isn't taken for a choice and a choice of that value isn't dropped.
  */
 const migrateSettings = (stored: Settings): Settings => {
   const { backgroundVideo, backgroundPulse, ...rest } = stored;
@@ -261,9 +266,11 @@ const migrateSettings = (stored: Settings): Settings => {
     ...(backgroundVideo === DEFAULT_BACKGROUND_SHOWN
       ? {}
       : { backgroundVideo }),
-    ...(backgroundPulse === DEFAULT_BACKGROUND_PULSE
+    ...(backgroundPulse === undefined ||
+    backgroundPulse === LEGACY_BACKGROUND_PULSE ||
+    rest.beatPulse !== undefined
       ? {}
-      : { backgroundPulse }),
+      : { beatPulse: backgroundPulse }),
   };
 };
 
@@ -873,8 +880,9 @@ const reducer = (state: State, action: Action): State => {
     case "collection-track": // a reply, for BpmCheck
     case "collection-download": // a reply, for the collection menu
     case "waveform": // a reply, for useWaveform
-    case "audio-cached": // these three are kept in AudioCache.ts's store
+    case "audio-cached": // these four are kept in AudioCache.ts's store
     case "audio-evicted":
+    case "audio-cache-usage":
     case "audio-download":
     case "error-reply": // the server also notifies, except for check-for-updates
       return state;
@@ -2615,7 +2623,7 @@ function App() {
     requestReply,
   );
   const backgroundRef = useRef<HTMLElement>(null);
-  const backgroundPulse = settings.backgroundPulse ?? DEFAULT_BACKGROUND_PULSE;
+  const backgroundPulse = settings.beatPulse ?? DEFAULT_BACKGROUND_PULSE;
   const background = useMemo(
     () => ({ ...DEFAULT_BACKGROUND, ...settings.background }),
     [settings.background],
@@ -3469,7 +3477,7 @@ function App() {
                   }
                   backgroundPulse={backgroundPulse}
                   setBackgroundPulse={(backgroundPulse) =>
-                    setSettings((s) => ({ ...s, backgroundPulse }))
+                    setSettings((s) => ({ ...s, beatPulse: backgroundPulse }))
                   }
                   background={background}
                   setBackground={(background) =>
@@ -3483,7 +3491,7 @@ function App() {
                   }
                   hasVisualOverrides={
                     settings.backgroundVideo !== undefined ||
-                    settings.backgroundPulse !== undefined ||
+                    settings.beatPulse !== undefined ||
                     settings.background !== undefined ||
                     settings.air !== undefined ||
                     settings.discoBall !== undefined
@@ -3493,7 +3501,7 @@ function App() {
                     setSettings((s) => ({
                       ...s,
                       backgroundVideo: undefined,
-                      backgroundPulse: undefined,
+                      beatPulse: undefined,
                       background: undefined,
                       air: undefined,
                       discoBall: undefined,
@@ -3640,6 +3648,8 @@ function App() {
                           >
                             <Button
                               label="Select all"
+                              icon={<ListChecks size="1em" aria-hidden />}
+                              isIconOnly
                               variant="ghost"
                               onClick={trackSelection.selectAll}
                             />
@@ -3652,6 +3662,9 @@ function App() {
                             </Text>
                             <Button
                               label="Deselect all"
+                              icon={<ListX size="1em" aria-hidden />}
+                              isIconOnly
+                              tooltip="Deselect all"
                               variant="ghost"
                               onClick={trackSelection.deselectAll}
                             />
@@ -3659,12 +3672,13 @@ function App() {
                               label="Delete selected"
                               variant="destructive"
                               icon={<TrashIcon />}
+                              isIconOnly
+                              tooltip="Delete selected"
                               onClick={deleteSelectedTracks}
                             />
                           </>
                         )}
                         <ExportDropDown
-                          isIconOnly={narrow}
                           selectionCount={trackSelection.selectionCount}
                           collections={state.collections ?? []}
                           exportToCollection={exportSelectedTracksToCollection}
@@ -3685,17 +3699,15 @@ function App() {
                           exportSelectionToJson={exportSelectionToJson}
                           exportAllToJson={exportAllToJson}
                         />
-                        {importMenu(narrow)}
+                        {importMenu(true)}
                         {!isGridDefaultView &&
                           state.collection &&
                           state.collection.size > 0 && (
                             <Button
                               label="Reset filters and sorting"
                               icon={<FunnelX size="1em" aria-hidden />}
-                              isIconOnly={narrow}
-                              tooltip={
-                                narrow ? "Reset filters and sorting" : undefined
-                              }
+                              isIconOnly
+                              tooltip="Reset filters and sorting"
                               variant="ghost"
                               onClick={(event) => {
                                 // A reset view is the whole collection, not a modified playlist.
@@ -3706,7 +3718,6 @@ function App() {
                           )}
                         {state.collection && state.collection.size > 0 && (
                           <ColumnsMenu
-                            isIconOnly={narrow}
                             gridRef={gridRef}
                             onReset={resetColumnState}
                           />

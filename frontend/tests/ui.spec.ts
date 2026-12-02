@@ -891,7 +891,7 @@ test("column customizations survive crossing the compact breakpoint", async ({
   // Plays first: a wider Title pushes it off-screen.
   await resize("play_count", 70);
   await resize("title", 100);
-  await page.getByRole("button", { name: "View", exact: true }).click();
+  await page.getByRole("button", { name: "Columns", exact: true }).click();
   await page.getByRole("menuitemcheckbox", { name: "Spotify ID" }).click();
   await page.keyboard.press("Escape");
   await expect.poll(async () => (await saved()).hidden).not.toContain("sp_id");
@@ -1410,6 +1410,7 @@ test("the visual effects reset to their defaults", async ({ page }) => {
   for (const field of [
     "backgroundVideo",
     "backgroundPulse",
+    "beatPulse",
     "background",
     "air",
     "discoBall",
@@ -1467,6 +1468,119 @@ test("settings stored with the old defaults have nothing to reset", async ({
   const stored = await storedSettings(page);
   expect(stored).not.toHaveProperty("backgroundVideo");
   expect(stored).not.toHaveProperty("backgroundPulse");
+  expect(stored).not.toHaveProperty("beatPulse");
+  await expect(
+    page.getByRole("slider", { name: "Background pulse" }),
+  ).toHaveAttribute("aria-valuenow", "0");
+});
+
+test("the nav bar shows how full the audio cache is", async ({ page }) => {
+  const { send } = await openApp(page);
+  const meter = page.getByRole("progressbar", { name: /^Audio cache/ });
+  await expect(meter).toHaveCount(0);
+  send({
+    type: "audio-cache-usage",
+    used_bytes: 3_200_000_000,
+    limit_bytes: 10_000_000_000,
+  });
+  await expect(meter).toHaveAttribute("aria-valuenow", "32");
+  // In the page's locale, which may use a decimal comma.
+  await expect(meter).toHaveAccessibleName(/3[.,]2 GB of 10 GB used/);
+  await expect(page.locator(".audio-cache-meter")).toContainText("32%");
+  // Keyboard users get the tooltip too.
+  await page.locator(".audio-cache-meter").focus();
+  await expect(page.getByRole("tooltip")).toContainText(
+    /3[.,]2 GB of 10 GB used/,
+  );
+  // A cache of less than a tenth of a GB isn't "0 GB".
+  send({
+    type: "audio-cache-usage",
+    used_bytes: 42_000_000,
+    limit_bytes: 10_000_000_000,
+  });
+  await expect(meter).toHaveAccessibleName(/42 MB of 10 GB used/);
+  // A reconnect keeps it until the new usage arrives.
+  send({
+    type: "backend-info",
+    version: "test",
+    home_dir: "/home/test",
+    audio_key: "test-key",
+  });
+  await expect(meter).toBeVisible();
+});
+
+test("on a phone the audio cache meter is in the settings", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  const { send } = await openApp(page);
+  send({
+    type: "audio-cache-usage",
+    used_bytes: 3_200_000_000,
+    limit_bytes: 10_000_000_000,
+  });
+  const meter = page.getByRole("progressbar", { name: /^Audio cache/ });
+  await page.getByRole("button", { name: "Settings" }).click();
+  await expect(meter).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(meter).toHaveCount(0);
+});
+
+test("the icon-only playlist menu marks a failed sync on its icon", async ({
+  page,
+}) => {
+  const { send } = await openApp(page);
+  send({
+    type: "playlists",
+    playlists: [
+      {
+        id: "p1",
+        name: "Warmup",
+        collection: "/audit/collection.db",
+        filter_model: {},
+        sort_model: [],
+        limit: null,
+        spotify: { auto_sync: true, playlist_id: "sp1" },
+        youtube: null,
+        updated_at: 1,
+        spotify_status: { url: null, synced_at: null, error: "Forbidden" },
+        youtube_status: null,
+      },
+    ],
+  });
+  const button = page.getByRole("button", { name: "Playlists", exact: true });
+  await expect(button.locator(".astryx-status-dot")).toBeVisible();
+  await expect(button.locator("svg").first()).toBeVisible();
+});
+
+test("a background pulse chosen before it defaulted to off is kept", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    if (localStorage.getItem("stereo_app_settings")) return;
+    localStorage.setItem(
+      "stereo_app_settings",
+      JSON.stringify({
+        appearance: "system",
+        repoPath: "",
+        collectionPath: "",
+        shufflePlay: false,
+        backgroundPulse: 80,
+      }),
+    );
+  });
+  await openApp(page);
+  await page.getByRole("button", { name: "Settings" }).click();
+  await expect(
+    page.getByRole("slider", { name: "Background pulse" }),
+  ).toHaveAttribute("aria-valuenow", "80");
+  // Stored again with the next change.
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Toggle shuffle play" }).click();
+  await expect
+    .poll(async () => (await storedSettings(page)).beatPulse)
+    .toBe(80);
+  expect(await storedSettings(page)).not.toHaveProperty("backgroundPulse");
 });
 
 test("the disco ball fits a short window, which keeps its cord setting", async ({
@@ -1758,7 +1872,7 @@ test("resetting filters and sorting keeps the displayed columns", async ({
   });
   await expect(clear).toHaveCount(0);
 
-  await page.getByRole("button", { name: "View", exact: true }).click();
+  await page.getByRole("button", { name: "Columns", exact: true }).click();
   await page.getByRole("menuitemcheckbox", { name: "Genre" }).click();
   await page.keyboard.press("Escape");
   const genreHeader = page.locator('.ag-header-cell[col-id="genre"]');
@@ -1786,7 +1900,7 @@ test("resetting filters and sorting keeps the displayed columns", async ({
       .getByText("Example track 1", { exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "View", exact: true }),
+    page.getByRole("button", { name: "Columns", exact: true }),
   ).toBeFocused();
   // One page query, for the final view, not one per change (besides the playback
   // queue's refresh, which asks for up to 10000 rows).
@@ -2167,8 +2281,13 @@ test("the speakers' clearance doesn't wrap the header where it would fit", async
   expect(await oneRow()).toBe(true);
   expect(await stackToMenu()).toBe(8);
   // From it, the clearance fits even with the widest sync status beside the
-  // Tailscale button.
-  await page.setViewportSize({ width: 1280, height: 800 });
+  // Tailscale button and the audio cache meter.
+  await page.setViewportSize({ width: 1360, height: 800 });
+  send({
+    type: "audio-cache-usage",
+    used_bytes: 3_200_000_000,
+    limit_bytes: 10_000_000_000,
+  });
   send({
     type: "tailscale",
     status: { state: "serving", url: "https://stereo.example.ts.net" },
@@ -2537,6 +2656,20 @@ test("a search result resumed from the collection plays on in the collection", a
 test("the background pulses with the playing track's beats", async ({
   page,
 }) => {
+  // Off by default.
+  await page.addInitScript(() => {
+    if (localStorage.getItem("stereo_app_settings")) return;
+    localStorage.setItem(
+      "stereo_app_settings",
+      JSON.stringify({
+        appearance: "system",
+        repoPath: "",
+        collectionPath: "",
+        shufflePlay: false,
+        beatPulse: 50,
+      }),
+    );
+  });
   const { send, messages } = await openApp(page, {
     audio: "ok",
     audioSeconds: 240,

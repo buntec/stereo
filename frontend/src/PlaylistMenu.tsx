@@ -60,18 +60,33 @@ function PlaylistMenu({
   const tooltip = hasSyncErrors
     ? `${active ? `${viewTooltip}. ` : ""}A playlist failed to sync: see Manage playlists.`
     : viewTooltip;
+  // Without a playlist the label adds nothing to the icon and tooltip.
+  const isIconOnly = !active;
+  const errorDot = (
+    <StatusDot variant="error" label="A playlist failed to sync" />
+  );
   return (
     <DropdownMenu
       menuWidth={300}
       button={{
         label,
+        isIconOnly,
         variant: "ghost",
         style: { maxWidth: "100%" },
         tooltip,
-        icon: hasSyncErrors ? (
-          <StatusDot variant="error" label="A playlist failed to sync" />
-        ) : (
+        // Alone, the icon keeps saying what the button is, with the error dot
+        // in its corner (as on the nav bar's account buttons); beside the
+        // label, the dot takes the icon's place.
+        className: isIconOnly ? "status-dot-button" : undefined,
+        icon: !hasSyncErrors ? (
           <ListBulletIcon />
+        ) : isIconOnly ? (
+          <>
+            <ListBulletIcon />
+            {errorDot}
+          </>
+        ) : (
+          errorDot
         ),
       }}
     >

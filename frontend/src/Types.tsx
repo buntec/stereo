@@ -469,6 +469,8 @@ export type ServerMsg =
   /** The tracks whose audio is downloaded, sent on connect. */
   | { type: "audio-cached"; yt_ids: string[] }
   | { type: "audio-evicted"; yt_ids: string[] }
+  /** How full the audio cache is, sent on connect and after each download. */
+  | { type: "audio-cache-usage"; used_bytes: number; limit_bytes: number }
   | {
       type: "waveform";
       id: number;
@@ -895,7 +897,12 @@ export type Settings = {
    * name); unset for the default, `DEFAULT_BACKGROUND_SHOWN`.
    */
   backgroundVideo?: boolean;
-  /** How strongly the background pulses with the beats, 0–100 (%); unset in older stored settings. */
+  /** How strongly the background pulses with the beats, 0–100 (%); unset for the default, `DEFAULT_BACKGROUND_PULSE`. */
+  beatPulse?: number;
+  /**
+   * `beatPulse` as stored when it defaulted to `LEGACY_BACKGROUND_PULSE`, read
+   * only to migrate it.
+   */
   backgroundPulse?: number;
   /** The background's saturation, opacity and blur; unset in older stored settings. */
   background?: Partial<BackgroundSettings>;
