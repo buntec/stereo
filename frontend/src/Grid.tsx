@@ -186,11 +186,19 @@ const compactSelectionColumn: SelectionColumnDef = {
   resizable: false,
 };
 
+// Keyed by position: a track may credit an artist twice, and duplicate keys leave stale
+// elements behind in cells that ag-Grid reuses for other rows.
 const ArtistCellRenderer = (params: ICellRendererParams<ITrack, string[]>) => (
   <HStack as="span" gap={0} vAlign="center" height="100%">
     {(params.value ?? []).map((artist, index) => (
-      <HStack as="span" key={artist} gap={0}>
-        {index > 0 && <Text as="span">, </Text>}
+      <HStack as="span" key={index} gap={0} vAlign="center">
+        {/* A middle dot, unlike a comma, sits evenly between the buttons' padding. Each
+            name is its own button, so screen readers need no separator. */}
+        {index > 0 && (
+          <Text as="span" aria-hidden>
+            ·
+          </Text>
+        )}
         <Button
           label={artist}
           variant="ghost"
