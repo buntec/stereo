@@ -1581,56 +1581,47 @@ const TX_BLOCK_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
 const TX_BLOCK_RETRIES: usize = 2;
 
 /// Spaces out requests to a rate-limited site: each [`Throttle::wait`] returns at least
-/// `interval` after the previous one, and none before the end of a [`Throttle::pause`].
+/// `interval` after the previous one returned, and none before the end of a
+/// [`Throttle::pause`]. Waits return one at a time, in the order they began; the time is
+/// recorded only when a wait returns, so waits that return late can't send at once, and a
+/// canceled wait holds up none of the others.
 struct Throttle {
     interval: std::time::Duration,
-    state: std::sync::Mutex<ThrottleState>,
-}
-
-struct ThrottleState {
-    next: tokio::time::Instant,
-    paused_until: tokio::time::Instant,
+    /// When the last wait returned. Held by the wait whose turn it is until it returns.
+    last: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    paused_until: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Throttle {
     fn new(interval: std::time::Duration) -> Self {
-        let now = tokio::time::Instant::now();
         Self {
             interval,
-            state: std::sync::Mutex::new(ThrottleState {
-                next: now,
-                paused_until: now,
-            }),
+            last: tokio::sync::Mutex::new(None),
+            paused_until: std::sync::Mutex::new(None),
         }
     }
 
     async fn wait(&self) {
+        let mut last = self.last.lock().await;
         loop {
-            let slot = {
-                let mut state = self.state.lock().unwrap();
-                let now = tokio::time::Instant::now();
-                if state.paused_until <= now && state.next <= now {
-                    state.next = now + self.interval;
-                    return;
-                }
-                let slot = state.next.max(state.paused_until).max(now);
-                state.next = slot + self.interval;
-                slot
+            let next = last.map(|last| last + self.interval);
+            let paused_until = *self.paused_until.lock().unwrap();
+            let Some(until) = next.max(paused_until) else {
+                break;
             };
-            tokio::time::sleep_until(slot).await;
-            // A pause that began while this waited delays it too.
-            let state = self.state.lock().unwrap();
-            if state.paused_until <= tokio::time::Instant::now() {
-                return;
+            if until <= tokio::time::Instant::now() {
+                break;
             }
+            // Checked again after sleeping, for a pause that began meanwhile.
+            tokio::time::sleep_until(until).await;
         }
+        *last = Some(tokio::time::Instant::now());
     }
 
     fn pause(&self, duration: std::time::Duration) {
-        let mut state = self.state.lock().unwrap();
-        state.paused_until = state
-            .paused_until
-            .max(tokio::time::Instant::now() + duration);
+        let until = tokio::time::Instant::now() + duration;
+        let mut paused_until = self.paused_until.lock().unwrap();
+        *paused_until = (*paused_until).max(Some(until));
     }
 }
 
@@ -1645,10 +1636,13 @@ async fn tx_fetch(request: impl Fn() -> wreq::RequestBuilder) -> anyhow::Result<
             .send()
             .await?;
         let rate_limited = resp.status() == wreq::StatusCode::TOO_MANY_REQUESTS;
+        if rate_limited {
+            // Even when this request gives up, the others wait out the block.
+            TX_THROTTLE.pause(TX_BLOCK_PAUSE);
+        }
         match response_text(resp).await {
             Err(e) if rate_limited && retries < TX_BLOCK_RETRIES => {
                 tracing::info!("Traxsource rate limit hit, retrying: {e:#}");
-                TX_THROTTLE.pause(TX_BLOCK_PAUSE);
                 retries += 1;
             }
             result => return result,
@@ -1711,8 +1705,10 @@ fn tx_credit_candidates(doc: &Html, credit: Credit) -> Vec<(String, String)> {
 }
 
 /// The paths [`tx_find_credit_path`] found (or `None` for no match) and when, by credit and
-/// normalized name. Latest releases look up the same names each time, and this halves the
-/// requests they make to Traxsource, whose rate limit (see [`TX_THROTTLE`]) sets their pace.
+/// name as searched for (not normalized: names that normalize alike, such as "North West" and
+/// "West North", are different searches and may rank Traxsource's catalogs differently).
+/// Latest releases look up the same names each time, and this halves the requests they make
+/// to Traxsource, whose rate limit (see [`TX_THROTTLE`]) sets their pace.
 type TxCreditPaths = HashMap<(Credit, String), (std::time::Instant, Option<String>)>;
 static TX_CREDIT_PATHS: LazyLock<std::sync::Mutex<TxCreditPaths>> = LazyLock::new(Default::default);
 const TX_CREDIT_PATH_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
@@ -1723,7 +1719,7 @@ async fn tx_find_credit_path(
     credit: Credit,
     name: &str,
 ) -> anyhow::Result<Option<String>> {
-    let key = (credit, crate::utils::normalize_for_match(name));
+    let key = (credit, name.to_string());
     if let Some((found_at, path)) = TX_CREDIT_PATHS.lock().unwrap().get(&key) {
         if found_at.elapsed() < TX_CREDIT_PATH_TTL {
             return Ok(path.clone());
@@ -4030,18 +4026,23 @@ enum NewReleaseItem {
     Warning(String),
 }
 
+/// A source's failures in a latest-releases search, shared with the search so that those not
+/// yet reported can be when the search ends early, at its result limit.
+type NewReleaseFailures = Arc<std::sync::Mutex<Vec<NewReleaseFailure>>>;
+
 /// One `source`'s releases by `names` (artist or label, flagged true for a label), each name's
 /// newest first as soon as they're fetched, `NEW_RELEASES_CONCURRENCY` names at a time. Every
 /// source runs at its own pace, so a slow or rate-limited one (Traxsource, see
-/// [`TX_THROTTLE`]) doesn't hold up the others' results.
+/// [`TX_THROTTLE`]) doesn't hold up the others' results. Failures are recorded in `failures`
+/// and taken from there for the warning at the end.
 fn source_new_releases(
     client: Arc<Client>,
     source: TrackSource,
     names: Arc<[(String, bool)]>,
     cutoff: NaiveDate,
     known_bp_tracks: KnownBpTracks,
+    failures: NewReleaseFailures,
 ) -> impl Stream<Item = NewReleaseItem> + Send + 'static {
-    let failures = Arc::new(std::sync::Mutex::new(vec![]));
     let name_count = names.len();
     let tracks = stream::iter(0..name_count)
         .map({
@@ -4289,19 +4290,24 @@ pub async fn search_new_releases(
         }
         // Each source's tracks are matched as they come, so the result limit takes the first
         // found rather than the newest. The results grid sorts them by release date.
-        let per_source = CATALOG_SOURCES
+        let mut failures: Vec<NewReleaseFailures> = vec![];
+        let per_source: Vec<_> = CATALOG_SOURCES
             .iter()
             .filter(|source| sources.contains(source))
             .map(|&source| {
+                let source_failures = NewReleaseFailures::default();
+                failures.push(source_failures.clone());
                 source_new_releases(
                     client.clone(),
                     source,
                     names.clone(),
                     cutoff,
                     known_bp_tracks.clone(),
+                    source_failures,
                 )
                 .boxed()
-            });
+            })
+            .collect();
         // An owned sender: a future borrowing one here isn't accepted as `Send` (rust#102211).
         let warn_tx = tx.clone();
         let ranked = stream::select_all(per_source).filter_map(move |item| {
@@ -4318,6 +4324,16 @@ pub async fn search_new_releases(
         });
         let mut seen = existing_yt_ids;
         stream_matched_tracks(&client, &tx, query_id, &mut seen, limit, ranked).await;
+        // Sources still under way when the limit was reached haven't reported their failures.
+        let unreported: Vec<NewReleaseFailure> = failures
+            .iter()
+            .flat_map(|failures| std::mem::take(&mut *failures.lock().unwrap()))
+            .collect();
+        report_source_failures(
+            &tx,
+            &summarize_new_release_failures(&unreported, names.len()),
+        )
+        .await;
         Ok(())
     })
     .await;
@@ -4699,36 +4715,101 @@ mod remix_match_tests {
         );
     }
 
+    /// Starts `n` waits on `throttle` and returns when each returned, in order.
+    async fn throttle_grants(throttle: &Arc<Throttle>, n: usize) -> Vec<tokio::time::Instant> {
+        let waits = (0..n).map(|_| {
+            let throttle = throttle.clone();
+            tokio::spawn(async move {
+                throttle.wait().await;
+                tokio::time::Instant::now()
+            })
+        });
+        let mut grants: Vec<_> = join_all(waits)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        grants.sort();
+        grants
+    }
+
     #[tokio::test]
-    async fn throttle_spaces_requests_and_waits_out_a_pause() {
+    async fn throttle_spaces_requests() {
         let interval = std::time::Duration::from_millis(30);
         let throttle = Arc::new(Throttle::new(interval));
-        let start = tokio::time::Instant::now();
-        let waits = (0..4).map(|_| {
-            let throttle = throttle.clone();
-            async move {
-                throttle.wait().await;
-                start.elapsed()
-            }
-        });
-        let mut times = join_all(waits).await;
-        times.sort();
-        for (i, t) in times.iter().enumerate() {
-            assert!(*t >= interval * i as u32, "wait {i} returned after {t:?}");
+        let grants = throttle_grants(&throttle, 4).await;
+        for pair in grants.windows(2) {
+            assert!(pair[1] - pair[0] >= interval, "grants {pair:?}");
         }
+    }
 
-        // A pause holds back waits that already have a slot before its end.
+    #[tokio::test]
+    async fn throttle_spaces_waits_that_return_late() {
+        // Waits queued while the runtime is busy return no closer together than the interval
+        // once it gets to them.
+        let interval = std::time::Duration::from_millis(20);
+        let throttle = Arc::new(Throttle::new(interval));
+        let waits: Vec<_> = (0..3)
+            .map(|_| {
+                let throttle = throttle.clone();
+                tokio::spawn(async move {
+                    throttle.wait().await;
+                    tokio::time::Instant::now()
+                })
+            })
+            .collect();
+        // Let each start waiting, then block the runtime past their turns.
+        tokio::task::yield_now().await;
+        std::thread::sleep(interval * 4);
+        let mut grants: Vec<_> = join_all(waits)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        grants.sort();
+        for pair in grants.windows(2) {
+            assert!(pair[1] - pair[0] >= interval, "grants {pair:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn canceled_throttle_waits_hold_up_nothing() {
+        let interval = std::time::Duration::from_millis(50);
+        let throttle = Arc::new(Throttle::new(interval));
+        throttle.wait().await;
+        let canceled: Vec<_> = (0..8)
+            .map(|_| {
+                let throttle = throttle.clone();
+                tokio::spawn(async move { throttle.wait().await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        canceled.iter().for_each(|wait| wait.abort());
+        let start = tokio::time::Instant::now();
+        throttle.wait().await;
+        assert!(
+            start.elapsed() < interval * 2,
+            "waited {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn throttle_pause_holds_back_waiting_requests() {
+        let throttle = Arc::new(Throttle::new(std::time::Duration::from_millis(10)));
+        throttle.wait().await;
         let waiting = tokio::spawn({
             let throttle = throttle.clone();
             async move {
                 throttle.wait().await;
-                start.elapsed()
+                tokio::time::Instant::now()
             }
         });
         tokio::task::yield_now().await;
-        let paused_at = start.elapsed();
-        throttle.pause(std::time::Duration::from_millis(200));
-        assert!(waiting.await.unwrap() >= paused_at + std::time::Duration::from_millis(200));
+        let pause = std::time::Duration::from_millis(100);
+        let paused_at = tokio::time::Instant::now();
+        throttle.pause(pause);
+        assert!(waiting.await.unwrap() >= paused_at + pause);
     }
 
     #[tokio::test]
