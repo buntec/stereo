@@ -274,6 +274,8 @@ fn probes(client: &Client) -> Vec<Probe> {
         probe("Traxsource labels", &label_probe, {
             let client = c();
             async move {
+                // Test the search, not the lookup cached by an earlier search.
+                scraper::tx_forget_credit_path(scraper::Credit::Label, LABEL_QUERY);
                 let tracks = scraper::tx_get_label_tracks(&client, LABEL_QUERY, 20, None).await?;
                 summarize_label(&tracks, |t| Some(&t.label))
             }
@@ -309,6 +311,8 @@ fn probes(client: &Client) -> Vec<Probe> {
         probe("Traxsource artists", &artist_probe, {
             let client = c();
             async move {
+                // Test the search, not the lookup cached by an earlier search.
+                scraper::tx_forget_credit_path(scraper::Credit::Artist, ARTIST_QUERY);
                 let tracks = scraper::tx_get_artist_tracks(&client, ARTIST_QUERY, 20, None).await?;
                 summarize_artist(&tracks, |t| {
                     scraper::credits_artist(&t.artists, &t.track_name, &t.mix_name, ARTIST_QUERY)

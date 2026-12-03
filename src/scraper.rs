@@ -1708,10 +1708,31 @@ fn tx_credit_candidates(doc: &Html, credit: Credit) -> Vec<(String, String)> {
 /// name as searched for (not normalized: names that normalize alike, such as "North West" and
 /// "West North", are different searches and may rank Traxsource's catalogs differently).
 /// Latest releases look up the same names each time, and this halves the requests they make
-/// to Traxsource, whose rate limit (see [`TX_THROTTLE`]) sets their pace.
-type TxCreditPaths = HashMap<(Credit, String), (std::time::Instant, Option<String>)>;
+/// to Traxsource, whose rate limit (see [`TX_THROTTLE`]) sets their pace. Ages are measured by
+/// the wall clock, since `Instant` stops while the system sleeps.
+type TxCreditPaths = HashMap<(Credit, String), (std::time::SystemTime, Option<String>)>;
 static TX_CREDIT_PATHS: LazyLock<std::sync::Mutex<TxCreditPaths>> = LazyLock::new(Default::default);
 const TX_CREDIT_PATH_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// How long "no such label or artist" is kept: one may be added to Traxsource any day.
+const TX_NO_CREDIT_PATH_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Whether a lookup made at `found_at` that found `path` is still good.
+fn tx_credit_path_is_fresh(found_at: std::time::SystemTime, path: &Option<String>) -> bool {
+    let ttl = match path {
+        Some(_) => TX_CREDIT_PATH_TTL,
+        None => TX_NO_CREDIT_PATH_TTL,
+    };
+    found_at.elapsed().is_ok_and(|age| age < ttl)
+}
+
+/// Forgets the cached Traxsource label or artist named `name`, so that the next lookup searches
+/// again. The health check uses this to test the search rather than the cache.
+pub fn tx_forget_credit_path(credit: Credit, name: &str) {
+    TX_CREDIT_PATHS
+        .lock()
+        .unwrap()
+        .remove(&(credit, name.to_string()));
+}
 
 /// The path of the Traxsource label or artist named `name` (see [`pick_credit`]).
 async fn tx_find_credit_path(
@@ -1721,7 +1742,7 @@ async fn tx_find_credit_path(
 ) -> anyhow::Result<Option<String>> {
     let key = (credit, name.to_string());
     if let Some((found_at, path)) = TX_CREDIT_PATHS.lock().unwrap().get(&key) {
-        if found_at.elapsed() < TX_CREDIT_PATH_TTL {
+        if tx_credit_path_is_fresh(*found_at, path) {
             return Ok(path.clone());
         }
     }
@@ -1733,10 +1754,9 @@ async fn tx_find_credit_path(
             break;
         }
     }
-    TX_CREDIT_PATHS
-        .lock()
-        .unwrap()
-        .insert(key, (std::time::Instant::now(), path.clone()));
+    let mut cache = TX_CREDIT_PATHS.lock().unwrap();
+    cache.retain(|_, (found_at, path)| tx_credit_path_is_fresh(*found_at, path));
+    cache.insert(key, (std::time::SystemTime::now(), path.clone()));
     Ok(path)
 }
 
@@ -3031,6 +3051,11 @@ fn merge_fixup(mut base: Track, found: Track) -> Track {
     base
 }
 
+/// How long a fixup waits for Traxsource, whose requests queue behind each other's (see
+/// [`TX_THROTTLE`]): enough for its own share of a bulk fixup's, but a fixup goes on without it
+/// rather than wait for a latest-releases search's or after a rate-limit block.
+const TX_FIXUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Searches Beatport, Traxsource, and Volumo for a match on `track`'s title/artists and uses
 /// it to fill in missing fields and clean up existing ones, if a candidate scores above the
 /// similarity threshold. SoundCloud is skipped since its metadata is too sparse to be useful
@@ -3052,7 +3077,11 @@ pub async fn fixup_track(client: Arc<Client>, track: Track) -> anyhow::Result<Op
     let (bp_res, vl_res, tx_res) = tokio::join!(
         bp_search_tracks(&client, &query),
         vl_search_tracks(&client, &query, 10),
-        tx_search_tracks(&client, &query),
+        async {
+            tokio::time::timeout(TX_FIXUP_DEADLINE, tx_search_tracks(&client, &query))
+                .await
+                .unwrap_or_else(|_| anyhow::bail!("skipped, as other searches are using it"))
+        },
     );
     let bp_tracks = bp_res.unwrap_or_else(|e| {
         tracing::warn!("Beatport fixup search failed: {e}");
@@ -4019,22 +4048,13 @@ async fn new_release_tracks(
     Ok(tracks)
 }
 
-/// What a source's part of a latest-releases search yields.
-enum NewReleaseItem {
-    Track(RawTrack),
-    /// The source's failures, once it has been through every name.
-    Warning(String),
-}
-
-/// A source's failures in a latest-releases search, shared with the search so that those not
-/// yet reported can be when the search ends early, at its result limit.
+/// The failures of a latest-releases search's sources, reported once it ends.
 type NewReleaseFailures = Arc<std::sync::Mutex<Vec<NewReleaseFailure>>>;
 
 /// One `source`'s releases by `names` (artist or label, flagged true for a label), each name's
 /// newest first as soon as they're fetched, `NEW_RELEASES_CONCURRENCY` names at a time. Every
 /// source runs at its own pace, so a slow or rate-limited one (Traxsource, see
-/// [`TX_THROTTLE`]) doesn't hold up the others' results. Failures are recorded in `failures`
-/// and taken from there for the warning at the end.
+/// [`TX_THROTTLE`]) doesn't hold up the others' results. Failures are recorded in `failures`.
 fn source_new_releases(
     client: Arc<Client>,
     source: TrackSource,
@@ -4042,48 +4062,30 @@ fn source_new_releases(
     cutoff: NaiveDate,
     known_bp_tracks: KnownBpTracks,
     failures: NewReleaseFailures,
-) -> impl Stream<Item = NewReleaseItem> + Send + 'static {
-    let name_count = names.len();
-    let tracks = stream::iter(0..name_count)
-        .map({
-            let failures = failures.clone();
-            move |i| {
-                let (client, names) = (client.clone(), names.clone());
-                let (failures, known_bp_tracks) = (failures.clone(), known_bp_tracks.clone());
-                async move {
-                    let (name, is_label) = &names[i];
-                    let result = new_release_tracks(
-                        &client,
+) -> impl Stream<Item = RawTrack> + Send + 'static {
+    stream::iter(0..names.len())
+        .map(move |i| {
+            let (client, names) = (client.clone(), names.clone());
+            let (failures, known_bp_tracks) = (failures.clone(), known_bp_tracks.clone());
+            async move {
+                let (name, is_label) = &names[i];
+                let result =
+                    new_release_tracks(&client, source, name, *is_label, cutoff, &known_bp_tracks)
+                        .await;
+                result.unwrap_or_else(|e| {
+                    let source = source_name(source);
+                    tracing::warn!("{source} new-releases search for {name:?} failed: {e:#}");
+                    failures.lock().unwrap().push(NewReleaseFailure {
                         source,
-                        name,
-                        *is_label,
-                        cutoff,
-                        &known_bp_tracks,
-                    )
-                    .await;
-                    result.unwrap_or_else(|e| {
-                        let source = source_name(source);
-                        tracing::warn!("{source} new-releases search for {name:?} failed: {e:#}");
-                        failures.lock().unwrap().push(NewReleaseFailure {
-                            source,
-                            name: name.clone(),
-                            error: format!("{e:#}"),
-                        });
-                        vec![]
-                    })
-                }
+                        name: name.clone(),
+                        error: format!("{e:#}"),
+                    });
+                    vec![]
+                })
             }
         })
         .buffer_unordered(NEW_RELEASES_CONCURRENCY)
         .flat_map(stream::iter)
-        .map(NewReleaseItem::Track);
-    let warnings = stream::once(async move {
-        let failures = std::mem::take(&mut *failures.lock().unwrap());
-        stream::iter(summarize_new_release_failures(&failures, name_count))
-    })
-    .flatten()
-    .map(NewReleaseItem::Warning);
-    tracks.chain(warnings)
 }
 
 /// One warning for a latest-releases search's failures, grouped by source, so an incomplete
@@ -4290,50 +4292,28 @@ pub async fn search_new_releases(
         }
         // Each source's tracks are matched as they come, so the result limit takes the first
         // found rather than the newest. The results grid sorts them by release date.
-        let mut failures: Vec<NewReleaseFailures> = vec![];
-        let per_source: Vec<_> = CATALOG_SOURCES
+        let failures = NewReleaseFailures::default();
+        let per_source = CATALOG_SOURCES
             .iter()
             .filter(|source| sources.contains(source))
             .map(|&source| {
-                let source_failures = NewReleaseFailures::default();
-                failures.push(source_failures.clone());
                 source_new_releases(
                     client.clone(),
                     source,
                     names.clone(),
                     cutoff,
                     known_bp_tracks.clone(),
-                    source_failures,
+                    failures.clone(),
                 )
                 .boxed()
-            })
-            .collect();
-        // An owned sender: a future borrowing one here isn't accepted as `Send` (rust#102211).
-        let warn_tx = tx.clone();
-        let ranked = stream::select_all(per_source).filter_map(move |item| {
-            let tx = warn_tx.clone();
-            async move {
-                match item {
-                    NewReleaseItem::Track(raw) => Some((raw, None)),
-                    NewReleaseItem::Warning(warning) => {
-                        report_source_failures(&tx, &[warning]).await;
-                        None
-                    }
-                }
-            }
-        });
+            });
+        let ranked = stream::select_all(per_source).map(|raw| (raw, None));
         let mut seen = existing_yt_ids;
         stream_matched_tracks(&client, &tx, query_id, &mut seen, limit, ranked).await;
-        // Sources still under way when the limit was reached haven't reported their failures.
-        let unreported: Vec<NewReleaseFailure> = failures
-            .iter()
-            .flat_map(|failures| std::mem::take(&mut *failures.lock().unwrap()))
-            .collect();
-        report_source_failures(
-            &tx,
-            &summarize_new_release_failures(&unreported, names.len()),
-        )
-        .await;
+        // Reported at the end in one warning, including those of sources still under way when
+        // the limit was reached.
+        let failures = std::mem::take(&mut *failures.lock().unwrap());
+        report_source_failures(&tx, &summarize_new_release_failures(&failures, names.len())).await;
         Ok(())
     })
     .await;
@@ -4713,6 +4693,16 @@ mod remix_match_tests {
             pick_credit(Credit::Artist, "Lucho", artists[..3].to_vec()),
             Some(2)
         );
+    }
+
+    #[test]
+    fn missing_traxsource_credits_are_looked_up_again_sooner() {
+        let ago = |secs| std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        let found = Some("/label/1/x".to_string());
+        assert!(tx_credit_path_is_fresh(ago(2 * 60 * 60), &found));
+        assert!(!tx_credit_path_is_fresh(ago(25 * 60 * 60), &found));
+        assert!(tx_credit_path_is_fresh(ago(30 * 60), &None));
+        assert!(!tx_credit_path_is_fresh(ago(2 * 60 * 60), &None));
     }
 
     /// Starts `n` waits on `throttle` and returns when each returned, in order.
