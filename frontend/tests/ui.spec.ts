@@ -483,6 +483,26 @@ test("rating changes on click and has an explicit clear action", async ({
     .toBe(true);
 });
 
+test("an artist credited twice leaves nothing behind when the row changes", async ({
+  page,
+}) => {
+  const { tracks } = await openApp(page);
+  const row = page.locator('.ag-row[row-index="0"]');
+  const artists = row.locator('[col-id="artists"]');
+  // A rating refreshes the grid's rows from the collection.
+  const refresh = (stars: number) =>
+    row
+      .getByRole("group", { name: "Rating for Example track 1" })
+      .getByRole("button", { name: `${stars} of 5 stars` })
+      .click();
+  tracks[0].artists = ["Myd", "Chambord", "Chambord"];
+  await refresh(5);
+  await expect(artists).toHaveText("Myd·Chambord·Chambord");
+  tracks[0].artists = ["LUCH", "Ape Drums"];
+  await refresh(3);
+  await expect(artists).toHaveText("LUCH·Ape Drums");
+});
+
 test("notifications stack and a later notification gets its full lifetime", async ({
   page,
 }) => {
