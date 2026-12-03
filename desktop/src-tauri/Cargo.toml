@@ -1,6 +1,6 @@
 [package]
 name = "stereo-desktop"
-version = "0.1.85"
+version = "0.1.86"
 description = "Desktop app for Stereo"
 edition = "2021"
 publish = false
