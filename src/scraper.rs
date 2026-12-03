@@ -1253,7 +1253,7 @@ pub async fn vl_search_tracks(
 }
 
 /// Whose catalog a label or artist search fetches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Credit {
     Label,
     Artist,
@@ -1570,14 +1570,100 @@ fn parse_tx_track(row: &scraper::ElementRef) -> Option<TXTrack> {
 static TX_SESSION_COOKIE: LazyLock<String> =
     LazyLock::new(|| format!("PHPSESSID={}", uuid::Uuid::new_v4().simple()));
 
+/// Traxsource's Cloudflare rule answers more than about 17 requests from one IP within ten
+/// seconds with a 429 challenge, even when they're made one at a time, and lifts it within
+/// seconds. A latest-releases search makes a few requests for each of dozens of names, so every
+/// request to the site waits its turn here, spaced to stay under the limit.
+static TX_THROTTLE: LazyLock<Throttle> =
+    LazyLock::new(|| Throttle::new(std::time::Duration::from_millis(700)));
+/// How long a 429 pauses Traxsource requests before they're retried.
+const TX_BLOCK_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
+const TX_BLOCK_RETRIES: usize = 2;
+
+/// Spaces out requests to a rate-limited site: each [`Throttle::wait`] returns at least
+/// `interval` after the previous one, and none before the end of a [`Throttle::pause`].
+struct Throttle {
+    interval: std::time::Duration,
+    state: std::sync::Mutex<ThrottleState>,
+}
+
+struct ThrottleState {
+    next: tokio::time::Instant,
+    paused_until: tokio::time::Instant,
+}
+
+impl Throttle {
+    fn new(interval: std::time::Duration) -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            interval,
+            state: std::sync::Mutex::new(ThrottleState {
+                next: now,
+                paused_until: now,
+            }),
+        }
+    }
+
+    async fn wait(&self) {
+        loop {
+            let slot = {
+                let mut state = self.state.lock().unwrap();
+                let now = tokio::time::Instant::now();
+                if state.paused_until <= now && state.next <= now {
+                    state.next = now + self.interval;
+                    return;
+                }
+                let slot = state.next.max(state.paused_until).max(now);
+                state.next = slot + self.interval;
+                slot
+            };
+            tokio::time::sleep_until(slot).await;
+            // A pause that began while this waited delays it too.
+            let state = self.state.lock().unwrap();
+            if state.paused_until <= tokio::time::Instant::now() {
+                return;
+            }
+        }
+    }
+
+    fn pause(&self, duration: std::time::Duration) {
+        let mut state = self.state.lock().unwrap();
+        state.paused_until = state
+            .paused_until
+            .max(tokio::time::Instant::now() + duration);
+    }
+}
+
+/// Sends a request to Traxsource through [`TX_THROTTLE`], with the session cookie, and reads
+/// its body. A 429 pauses every Traxsource request for a while before this one is retried.
+async fn tx_fetch(request: impl Fn() -> wreq::RequestBuilder) -> anyhow::Result<String> {
+    let mut retries = 0;
+    loop {
+        TX_THROTTLE.wait().await;
+        let resp = request()
+            .header(wreq::header::COOKIE, TX_SESSION_COOKIE.as_str())
+            .send()
+            .await?;
+        let rate_limited = resp.status() == wreq::StatusCode::TOO_MANY_REQUESTS;
+        match response_text(resp).await {
+            Err(e) if rate_limited && retries < TX_BLOCK_RETRIES => {
+                tracing::info!("Traxsource rate limit hit, retrying: {e:#}");
+                TX_THROTTLE.pause(TX_BLOCK_PAUSE);
+                retries += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn tx_search_page(client: &Client, q: &str) -> anyhow::Result<Html> {
-    let resp = client
-        .get("https://www.traxsource.com/search")
-        .query(&[("term", q)])
-        .header(wreq::header::COOKIE, TX_SESSION_COOKIE.as_str())
-        .send()
-        .await?;
-    Ok(Html::parse_document(&response_text(resp).await?))
+    let html = tx_fetch(|| {
+        client
+            .get("https://www.traxsource.com/search")
+            .query(&[("term", q)])
+    })
+    .await?;
+    Ok(Html::parse_document(&html))
 }
 
 /// A page's number of track rows and the released tracks among them. Pre-orders show
@@ -1624,19 +1710,38 @@ fn tx_credit_candidates(doc: &Html, credit: Credit) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The paths [`tx_find_credit_path`] found (or `None` for no match) and when, by credit and
+/// normalized name. Latest releases look up the same names each time, and this halves the
+/// requests they make to Traxsource, whose rate limit (see [`TX_THROTTLE`]) sets their pace.
+type TxCreditPaths = HashMap<(Credit, String), (std::time::Instant, Option<String>)>;
+static TX_CREDIT_PATHS: LazyLock<std::sync::Mutex<TxCreditPaths>> = LazyLock::new(Default::default);
+const TX_CREDIT_PATH_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// The path of the Traxsource label or artist named `name` (see [`pick_credit`]).
 async fn tx_find_credit_path(
     client: &Client,
     credit: Credit,
     name: &str,
 ) -> anyhow::Result<Option<String>> {
-    for query in credit.queries(name) {
-        let candidates = tx_credit_candidates(&tx_search_page(client, &query).await?, credit);
-        if let Some(path) = pick_credit(credit, name, candidates) {
-            return Ok(Some(path));
+    let key = (credit, crate::utils::normalize_for_match(name));
+    if let Some((found_at, path)) = TX_CREDIT_PATHS.lock().unwrap().get(&key) {
+        if found_at.elapsed() < TX_CREDIT_PATH_TTL {
+            return Ok(path.clone());
         }
     }
-    Ok(None)
+    let mut path = None;
+    for query in credit.queries(name) {
+        let candidates = tx_credit_candidates(&tx_search_page(client, &query).await?, credit);
+        path = pick_credit(credit, name, candidates);
+        if path.is_some() {
+            break;
+        }
+    }
+    TX_CREDIT_PATHS
+        .lock()
+        .unwrap()
+        .insert(key, (std::time::Instant::now(), path.clone()));
+    Ok(path)
 }
 
 /// Fetches up to `limit` tracks released on the Traxsource label named `name`, newest first
@@ -1690,21 +1795,17 @@ async fn tx_credit_page(
     url: &str,
     page: usize,
 ) -> anyhow::Result<(usize, Vec<TXTrack>)> {
-    let resp = client
-        .get(url)
-        .query(&[
+    let html = tx_fetch(|| {
+        client.get(url).query(&[
             ("cn", "tracks"),
             ("ipp", TX_PAGE_SIZE.to_string().as_str()),
             ("ob", "r_date"),
             ("so", "desc"),
             ("page", page.to_string().as_str()),
         ])
-        .header(wreq::header::COOKIE, TX_SESSION_COOKIE.as_str())
-        .send()
-        .await?;
-    Ok(parse_tx_page(&Html::parse_document(
-        &response_text(resp).await?,
-    )))
+    })
+    .await?;
+    Ok(parse_tx_page(&Html::parse_document(&html)))
 }
 
 /// Pre-orders come first and can fill whole pages, so this pages on until it has `limit`
@@ -1767,7 +1868,7 @@ fn parse_tx_top100(html: &str) -> Vec<(usize, TXTrack)> {
 pub async fn tx_get_top100(client: &Client) -> anyhow::Result<Vec<(usize, TXTrack)>> {
     let url = "https://www.traxsource.com/top/tracks";
     tracing::info!("Fetching Traxsource top 100: {url}");
-    let html = response_text(client.get(url).send().await?).await?;
+    let html = tx_fetch(|| client.get(url)).await?;
     let chart = parse_tx_top100(&html);
     if chart.is_empty() {
         anyhow::bail!("no top-100 chart found on {url}");
@@ -3859,85 +3960,129 @@ struct NewReleaseFailure {
     error: String,
 }
 
-/// Fetches releases by a single artist or label name across the selected catalog sources,
-/// dropping anything released before `cutoff`. Not every source honors a date range, so all
-/// are filtered here. Failed sources are returned along with the tracks.
-async fn gather_new_release_raw_tracks(
+/// A catalog `source`'s releases by the artist or label `name` from `cutoff` to today, newest
+/// first. Not every source honors a date range, so all are filtered here.
+async fn new_release_tracks(
     client: &Client,
+    source: TrackSource,
     name: &str,
     is_label: bool,
     cutoff: NaiveDate,
-    sources: &[TrackSource],
     known_bp_tracks: &KnownBpTracks,
-) -> (Vec<RawTrack>, Vec<NewReleaseFailure>) {
+) -> anyhow::Result<Vec<RawTrack>> {
     let per_source_limit = 100;
-    let (bp_res, sc_res, vl_res, tx_res) = tokio::join!(
-        async {
-            if !sources.contains(&TrackSource::Beatport) {
-                return Ok(vec![]);
+    let tracks = match source {
+        TrackSource::Beatport if is_label => {
+            match bp_find_label(client, name, known_bp_tracks).await? {
+                Some(label) => raw(
+                    bp_get_label_releases(client, &label, Some(cutoff)).await?,
+                    RawTrack::Bp,
+                ),
+                None => vec![],
             }
-            if is_label {
-                match bp_find_label(client, name, known_bp_tracks).await? {
-                    Some(label) => bp_get_label_releases(client, &label, Some(cutoff)).await,
-                    None => Ok(vec![]),
-                }
-            } else {
-                match bp_find_artist(client, name, known_bp_tracks).await? {
-                    Some(artist) => bp_get_artist_releases(client, &artist, Some(cutoff)).await,
-                    None => Ok(vec![]),
-                }
-            }
+        }
+        TrackSource::Beatport => match bp_find_artist(client, name, known_bp_tracks).await? {
+            Some(artist) => raw(
+                bp_get_artist_releases(client, &artist, Some(cutoff)).await?,
+                RawTrack::Bp,
+            ),
+            None => vec![],
         },
-        async {
-            if sources.contains(&TrackSource::Soundcloud) {
-                sc_tracks_by_person(client, name, 50, is_label).await
-            } else {
-                Ok(vec![])
-            }
-        },
-        async {
-            if !sources.contains(&TrackSource::Volumo) {
-                Ok(vec![])
-            } else if is_label {
-                vl_get_label_tracks(client, name, per_source_limit, Some(cutoff)).await
-            } else {
-                vl_get_artist_tracks(client, name, per_source_limit, Some(cutoff)).await
-            }
-        },
-        async {
-            if !sources.contains(&TrackSource::Traxsource) {
-                Ok(vec![])
-            } else if is_label {
-                tx_get_label_tracks(client, name, per_source_limit, Some(cutoff)).await
-            } else {
-                tx_get_artist_tracks(client, name, per_source_limit, Some(cutoff)).await
-            }
-        },
-    );
+        TrackSource::Soundcloud => raw(
+            sc_tracks_by_person(client, name, 50, is_label).await?,
+            RawTrack::Sc,
+        ),
+        TrackSource::Volumo if is_label => raw(
+            vl_get_label_tracks(client, name, per_source_limit, Some(cutoff)).await?,
+            RawTrack::Vl,
+        ),
+        TrackSource::Volumo => raw(
+            vl_get_artist_tracks(client, name, per_source_limit, Some(cutoff)).await?,
+            RawTrack::Vl,
+        ),
+        TrackSource::Traxsource if is_label => raw(
+            tx_get_label_tracks(client, name, per_source_limit, Some(cutoff)).await?,
+            RawTrack::Tx,
+        ),
+        TrackSource::Traxsource => raw(
+            tx_get_artist_tracks(client, name, per_source_limit, Some(cutoff)).await?,
+            RawTrack::Tx,
+        ),
+        TrackSource::Spotify | TrackSource::AppleMusic | TrackSource::Shazam => vec![],
+    };
 
     // Not-yet-released tracks (pre-order pages) sneak past a lower-bound-only filter, and
     // Beatport's own `publish_date` query param isn't reliably honored server-side, so every
     // source gets the same client-side [cutoff, today] range check regardless of backend.
     let today = chrono::Local::now().date_naive();
-    let in_range = |d: NaiveDate| d >= cutoff && d <= today;
-    let mut failures = vec![];
-    let mut tracks = vec![];
-    let mut collect = |source: &'static str, res: anyhow::Result<Vec<RawTrack>>| match res {
-        Ok(found) => tracks.extend(found.into_iter().filter(|t| in_range(t.release_date()))),
-        Err(e) => {
-            tracing::warn!("{source} new-releases search for {name:?} failed: {e:#}");
-            failures.push(NewReleaseFailure {
-                source,
-                name: name.to_string(),
-                error: format!("{e:#}"),
-            });
-        }
-    };
-    collect("Beatport", bp_res.map(|v| raw(v, RawTrack::Bp)));
-    collect("SoundCloud", sc_res.map(|v| raw(v, RawTrack::Sc)));
-    collect("Volumo", vl_res.map(|v| raw(v, RawTrack::Vl)));
-    collect("Traxsource", tx_res.map(|v| raw(v, RawTrack::Tx)));
-    (tracks, failures)
+    let mut tracks: Vec<_> = tracks
+        .into_iter()
+        .filter(|t| (cutoff..=today).contains(&t.release_date()))
+        .collect();
+    tracks.sort_by_key(|t| std::cmp::Reverse(t.release_date()));
+    Ok(tracks)
+}
+
+/// What a source's part of a latest-releases search yields.
+enum NewReleaseItem {
+    Track(RawTrack),
+    /// The source's failures, once it has been through every name.
+    Warning(String),
+}
+
+/// One `source`'s releases by `names` (artist or label, flagged true for a label), each name's
+/// newest first as soon as they're fetched, `NEW_RELEASES_CONCURRENCY` names at a time. Every
+/// source runs at its own pace, so a slow or rate-limited one (Traxsource, see
+/// [`TX_THROTTLE`]) doesn't hold up the others' results.
+fn source_new_releases(
+    client: Arc<Client>,
+    source: TrackSource,
+    names: Arc<[(String, bool)]>,
+    cutoff: NaiveDate,
+    known_bp_tracks: KnownBpTracks,
+) -> impl Stream<Item = NewReleaseItem> + Send + 'static {
+    let failures = Arc::new(std::sync::Mutex::new(vec![]));
+    let name_count = names.len();
+    let tracks = stream::iter(0..name_count)
+        .map({
+            let failures = failures.clone();
+            move |i| {
+                let (client, names) = (client.clone(), names.clone());
+                let (failures, known_bp_tracks) = (failures.clone(), known_bp_tracks.clone());
+                async move {
+                    let (name, is_label) = &names[i];
+                    let result = new_release_tracks(
+                        &client,
+                        source,
+                        name,
+                        *is_label,
+                        cutoff,
+                        &known_bp_tracks,
+                    )
+                    .await;
+                    result.unwrap_or_else(|e| {
+                        let source = source_name(source);
+                        tracing::warn!("{source} new-releases search for {name:?} failed: {e:#}");
+                        failures.lock().unwrap().push(NewReleaseFailure {
+                            source,
+                            name: name.clone(),
+                            error: format!("{e:#}"),
+                        });
+                        vec![]
+                    })
+                }
+            }
+        })
+        .buffer_unordered(NEW_RELEASES_CONCURRENCY)
+        .flat_map(stream::iter)
+        .map(NewReleaseItem::Track);
+    let warnings = stream::once(async move {
+        let failures = std::mem::take(&mut *failures.lock().unwrap());
+        stream::iter(summarize_new_release_failures(&failures, name_count))
+    })
+    .flatten()
+    .map(NewReleaseItem::Warning);
+    tracks.chain(warnings)
 }
 
 /// One warning for a latest-releases search's failures, grouped by source, so an incomplete
@@ -4133,7 +4278,7 @@ pub async fn search_new_releases(
     let limit = limit.min(SEARCH_MAX_LIMIT);
     run_search(&tx, query_id, "search_new_releases", || async {
         let cutoff = chrono::Local::now().date_naive() - chrono::Duration::days(days);
-        let names: Vec<(String, bool)> = artists
+        let names: Arc<[(String, bool)]> = artists
             .into_iter()
             .map(|a| (a, false))
             .chain(labels.into_iter().map(|l| (l, true)))
@@ -4142,35 +4287,35 @@ pub async fn search_new_releases(
         if !check_catalog_sources(&tx, &sources, "search for latest releases").await {
             return Ok(());
         }
-        let name_count = names.len();
-        let per_name: Vec<(Vec<RawTrack>, Vec<NewReleaseFailure>)> = stream::iter(names)
-            .map(|(name, is_label)| {
-                let client = client.clone();
-                let sources = sources.clone();
-                let known_bp_tracks = known_bp_tracks.clone();
-                async move {
-                    gather_new_release_raw_tracks(
-                        &client,
-                        &name,
-                        is_label,
-                        cutoff,
-                        &sources,
-                        &known_bp_tracks,
-                    )
-                    .await
+        // Each source's tracks are matched as they come, so the result limit takes the first
+        // found rather than the newest. The results grid sorts them by release date.
+        let per_source = CATALOG_SOURCES
+            .iter()
+            .filter(|source| sources.contains(source))
+            .map(|&source| {
+                source_new_releases(
+                    client.clone(),
+                    source,
+                    names.clone(),
+                    cutoff,
+                    known_bp_tracks.clone(),
+                )
+                .boxed()
+            });
+        // An owned sender: a future borrowing one here isn't accepted as `Send` (rust#102211).
+        let warn_tx = tx.clone();
+        let ranked = stream::select_all(per_source).filter_map(move |item| {
+            let tx = warn_tx.clone();
+            async move {
+                match item {
+                    NewReleaseItem::Track(raw) => Some((raw, None)),
+                    NewReleaseItem::Warning(warning) => {
+                        report_source_failures(&tx, &[warning]).await;
+                        None
+                    }
                 }
-            })
-            .buffer_unordered(NEW_RELEASES_CONCURRENCY)
-            .collect()
-            .await;
-
-        let (per_name, failures): (Vec<_>, Vec<_>) = per_name.into_iter().unzip();
-        let failures: Vec<NewReleaseFailure> = failures.into_iter().flatten().collect();
-        report_source_failures(&tx, &summarize_new_release_failures(&failures, name_count)).await;
-        let mut raw_tracks: Vec<RawTrack> = per_name.into_iter().flatten().collect();
-        raw_tracks.sort_by_key(|t| std::cmp::Reverse(t.release_date()));
-
-        let ranked = stream::iter(raw_tracks.into_iter().map(|raw| (raw, None)));
+            }
+        });
         let mut seen = existing_yt_ids;
         stream_matched_tracks(&client, &tx, query_id, &mut seen, limit, ranked).await;
         Ok(())
@@ -4552,6 +4697,38 @@ mod remix_match_tests {
             pick_credit(Credit::Artist, "Lucho", artists[..3].to_vec()),
             Some(2)
         );
+    }
+
+    #[tokio::test]
+    async fn throttle_spaces_requests_and_waits_out_a_pause() {
+        let interval = std::time::Duration::from_millis(30);
+        let throttle = Arc::new(Throttle::new(interval));
+        let start = tokio::time::Instant::now();
+        let waits = (0..4).map(|_| {
+            let throttle = throttle.clone();
+            async move {
+                throttle.wait().await;
+                start.elapsed()
+            }
+        });
+        let mut times = join_all(waits).await;
+        times.sort();
+        for (i, t) in times.iter().enumerate() {
+            assert!(*t >= interval * i as u32, "wait {i} returned after {t:?}");
+        }
+
+        // A pause holds back waits that already have a slot before its end.
+        let waiting = tokio::spawn({
+            let throttle = throttle.clone();
+            async move {
+                throttle.wait().await;
+                start.elapsed()
+            }
+        });
+        tokio::task::yield_now().await;
+        let paused_at = start.elapsed();
+        throttle.pause(std::time::Duration::from_millis(200));
+        assert!(waiting.await.unwrap() >= paused_at + std::time::Duration::from_millis(200));
     }
 
     #[tokio::test]
