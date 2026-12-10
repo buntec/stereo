@@ -173,8 +173,14 @@ const keepFlexAfterResize = (ev: ColumnResizedEvent<ITrack>) => {
   const entry = flexWeights.get(api) ?? { dragging: false };
   const columns = flexColumnsOf(api);
   if (ev.source !== "uiColumnResized") {
-    if (!entry.dragging && !entry.cramped) {
-      flexWeights.set(api, { ...entry, weights: currentWeights(columns) });
+    // Once every free-text column flexes again (e.g. the columns were reset), a cramped
+    // drag's weights no longer apply.
+    const allFlex = columns.every((c) => c.getFlex() != null);
+    if (!entry.dragging && (!entry.cramped || allFlex)) {
+      flexWeights.set(api, {
+        dragging: false,
+        weights: currentWeights(columns),
+      });
     }
     return;
   }
@@ -214,6 +220,11 @@ const keepFlexAfterResize = (ev: ColumnResizedEvent<ITrack>) => {
 const refitFlexColumns = ({ api }: GridSizeChangedEvent<ITrack>) => {
   const entry = flexWeights.get(api);
   if (!entry?.cramped || !entry.weights) return;
+  const columns = flexColumnsOf(api);
+  if (columns.every((c) => c.getFlex() != null)) {
+    flexWeights.set(api, { dragging: false, weights: currentWeights(columns) });
+    return;
+  }
   const { left, right } = api.getHorizontalPixelRange();
   const used = api
     .getAllDisplayedColumns()

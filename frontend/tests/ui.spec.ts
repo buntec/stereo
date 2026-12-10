@@ -1152,6 +1152,28 @@ test("a free-text column dragged wider in a cramped grid keeps its width", async
   expect((await widthOf("label")) / title).toBeCloseTo(100 / 155, 1);
 });
 
+test("resetting the columns drops a cramped drag's proportions", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openApp(page);
+  const { widthOf, drag, fills } = columnHelpers(page);
+  await expect.poll(async () => widthOf("title")).toBe(100);
+  await drag("title", 55);
+  await expect.poll(async () => widthOf("title")).toBe(155);
+  await page.getByRole("button", { name: "Columns", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Reset columns" }).click();
+  await page.keyboard.press("Escape");
+  await expect.poll(async () => widthOf("title")).toBe(100);
+
+  // The default proportions (3:3:2), not the drag's.
+  await page.setViewportSize({ width: 1600, height: 844 });
+  await fills();
+  const title = await widthOf("title");
+  expect((await widthOf("artists")) / title).toBeCloseTo(1, 1);
+  expect((await widthOf("label")) / title).toBeCloseTo(2 / 3, 1);
+});
+
 test("free-text columns a saved state lacks get their default flex", async ({
   page,
 }) => {
