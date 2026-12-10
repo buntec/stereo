@@ -85,9 +85,8 @@
    buttons over the waveform, and so do all the other header and toolbar controls,
    so they look alike, wherever the stacks reach. Not the search box, which has its
    own surface, nor the buttons in dialogs and menus these contain, nor solid
-   (primary, destructive) buttons, which are opaque anyway. Bare text is no control:
-   only a count leading the toolbar, where the stack runs, gets it. It's a background
-   image, so a button's own hover and pressed colors still show through. */
+   (primary, destructive) buttons, which are opaque anyway. It's a background image,
+   so a button's own hover and pressed colors still show through. */
 :is(.app-header, .collection-toolbar)
   :is(.astryx-button, .astryx-segmented-control):not(
     .header-search *,
@@ -95,12 +94,7 @@
     [popover] *,
     [data-variant="primary"],
     [data-variant="destructive"]
-  ),
-.collection-toolbar
-  .astryx-toolbar
-  > *
-  > .astryx-stack
-  > .astryx-text:first-child {
+  ) {
   --speaker-stack-glass: rgb(from var(--color-background-surface) r g b / 0.1);
   background-image: linear-gradient(
     var(--speaker-stack-glass),
@@ -109,15 +103,10 @@
   -webkit-backdrop-filter: blur(var(--spacing-2));
   backdrop-filter: blur(var(--spacing-2));
 }
-/* A count is bare text: pad its glass out without moving it. */
-.collection-toolbar
-  .astryx-toolbar
-  > *
-  > .astryx-stack
-  > .astryx-text:first-child {
-  padding: var(--spacing-1) var(--spacing-2);
-  margin: calc(-1 * var(--spacing-1)) calc(-1 * var(--spacing-2));
-  border-radius: var(--radius-full);
+
+/* The count ends the toolbar, at the right even on a wrapped line. */
+.collection-toolbar .track-count {
+  margin-inline-start: auto;
 }
 
 /* The search grows up to a comfortable query width; the auto margins then take

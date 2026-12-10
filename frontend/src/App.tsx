@@ -3578,10 +3578,6 @@ function App() {
                   >
                     {isSearchGridActive ? (
                       <>
-                        <Text type="label" hasTabularNumbers>
-                          {state.search_results?.length ?? 0} results ·{" "}
-                          {state.search_results_selection?.length ?? 0} selected
-                        </Text>
                         <Button
                           variant="primary"
                           label={`Add selected (${state.search_results_selection?.length ?? 0})`}
@@ -3598,6 +3594,14 @@ function App() {
                           icon={<Cross2Icon />}
                           onClick={handleExitSearch}
                         />
+                        <Text
+                          type="label"
+                          hasTabularNumbers
+                          className="track-count"
+                        >
+                          {state.search_results?.length ?? 0} results ·{" "}
+                          {state.search_results_selection?.length ?? 0} selected
+                        </Text>
                       </>
                     ) : (
                       <>
@@ -3628,15 +3632,6 @@ function App() {
                             onManage={() => setPlaylistsOpen(true)}
                           />
                         )}
-                        <Text type="label" hasTabularNumbers>
-                          {visibleTrackCount}
-                          {filteredRowCount !== undefined &&
-                          state.collection &&
-                          filteredRowCount !== state.collection.size
-                            ? ` / ${state.collection.size}`
-                            : ""}{" "}
-                          tracks
-                        </Text>
                         {canSelectAllTracks && (
                           <Tooltip
                             content={
@@ -3722,6 +3717,19 @@ function App() {
                             onReset={resetColumnState}
                           />
                         )}
+                        <Text
+                          type="label"
+                          hasTabularNumbers
+                          className="track-count"
+                        >
+                          {visibleTrackCount}
+                          {filteredRowCount !== undefined &&
+                          state.collection &&
+                          filteredRowCount !== state.collection.size
+                            ? ` / ${state.collection.size}`
+                            : ""}{" "}
+                          tracks
+                        </Text>
                       </>
                     )}
                   </HStack>
