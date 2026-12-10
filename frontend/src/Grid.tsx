@@ -47,6 +47,7 @@ import {
   colorSchemeDark,
   type GridState,
   type StateUpdatedEvent,
+  type ColumnResizedEvent,
 } from "ag-grid-community";
 
 import { AllCommunityModule, ModuleRegistry } from "ag-grid-community";
@@ -109,11 +110,73 @@ const compactWidth = (width: number): ColDef => ({
 });
 
 // Free-text columns share whatever space the other columns leave. They are resizable;
-// resizing one takes space from the flex columns to its right.
+// resizing one takes space from the flex columns to its right. ag-Grid then gives the
+// resized column, and every flex column to its left, a fixed width, so `keepFlexAfterResize`
+// turns their widths back into flex values once the drag ends: they keep the user's
+// proportions and still fill the grid on a wider screen.
 const flexWidth = (flex: number): ColDef => ({
   initialFlex: flex,
   minWidth: 120,
 });
+
+const isFlexColumn = (c: ColDef) => !!c.initialFlex;
+
+// Only for a finished drag: applying the state fires further (API-sourced) resize events,
+// which are ignored here.
+const keepFlexAfterResize = (ev: ColumnResizedEvent<ITrack>) => {
+  if (!ev.finished || ev.source !== "uiColumnResized") return;
+  const state = ev.api
+    .getColumns()
+    ?.filter((c) => isFlexColumn(c.getColDef()))
+    .map((c) => ({ colId: c.getColId(), flex: c.getActualWidth() }));
+  if (state?.length) ev.api.applyColumnState({ state });
+};
+
+// Restoring a saved state clears the flex of every column its sizing doesn't list, so the
+// flex columns it lacks get their defaults back. A flex column saved with a fixed width
+// (resized before `keepFlexAfterResize`, or auto-sized) becomes flex again, with its width
+// as the flex value. The saved flex columns' widths give the pixels per flex unit to put
+// all of them on the same scale.
+const restoreFlexColumns = (state: GridState, colDefs: ColDef[]): GridState => {
+  const saved = state.columnSizing?.columnSizingModel ?? [];
+  const defaultFlex = new Map(
+    colDefs.flatMap((c) =>
+      c.field && c.initialFlex ? [[c.field, c.initialFlex] as const] : [],
+    ),
+  );
+  const flexSaved = saved.filter((s) => defaultFlex.has(s.colId));
+  const pinned = flexSaved.filter((s) => s.flex == null && s.width);
+  // Pixels per flex unit, only needed when fixed widths are mixed with flex values (or
+  // defaults): from the saved flex columns' widths, else from the fixed ones' defaults.
+  const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
+  const flexed = flexSaved.filter((s) => s.flex && s.width);
+  const [widths, flexes] = flexed.length
+    ? [flexed.map((s) => s.width ?? 0), flexed.map((s) => s.flex ?? 0)]
+    : [
+        pinned.map((s) => s.width ?? 0),
+        pinned.map((s) => defaultFlex.get(s.colId) ?? 0),
+      ];
+  const pxPerFlex = sum(flexes) ? sum(widths) / sum(flexes) : 1;
+  const scale = (flex: number) => (pinned.length ? flex * pxPerFlex : flex);
+  const savedIds = new Set(saved.map((s) => s.colId));
+  const model = [
+    ...saved.map((s) =>
+      !defaultFlex.has(s.colId)
+        ? s
+        : s.flex == null
+          ? s.width
+            ? { ...s, flex: s.width }
+            : s
+          : { ...s, flex: scale(s.flex) },
+    ),
+    ...colDefs.flatMap((c) =>
+      c.field && c.initialFlex && !savedIds.has(c.field)
+        ? [{ colId: c.field, flex: scale(c.initialFlex) }]
+        : [],
+    ),
+  ];
+  return { ...state, columnSizing: { columnSizingModel: model } };
+};
 
 // The grid moves Tab from cell to cell, skipping the buttons within one. In the controls
 // column, Tab and Shift+Tab step through the cell's buttons first, from the cell itself to the
@@ -954,6 +1017,7 @@ export const SearchResultsGrid = ({
         rowHeight={rowHeight}
         context={context}
         onSelectionChanged={onSelectionChanged}
+        onColumnResized={keepFlexAfterResize}
       />
       <GridScrollButtons
         showTop={scrolledDown}
@@ -1212,23 +1276,10 @@ export const TracksGrid = ({
     },
   ]);
 
-  // Restoring a saved state clears the flex of every column its sizing doesn't list, so
-  // add the flex defaults back for columns the user hasn't resized (resizing a flex
-  // column gives it a fixed width, which is then saved).
-  const restoredState = useMemo<GridState | undefined>(() => {
-    if (!initialState) return undefined;
-    const saved = initialState.columnSizing?.columnSizingModel ?? [];
-    const savedIds = new Set(saved.map((s) => s.colId));
-    const flexDefaults = colDefs.flatMap((c) =>
-      c.field && c.initialFlex && !savedIds.has(c.field)
-        ? [{ colId: c.field, flex: c.initialFlex }]
-        : [],
-    );
-    return {
-      ...initialState,
-      columnSizing: { columnSizingModel: [...saved, ...flexDefaults] },
-    };
-  }, [initialState, colDefs]);
+  const restoredState = useMemo(
+    () => initialState && restoreFlexColumns(initialState, colDefs),
+    [initialState, colDefs],
+  );
 
   const rowSelection = useMemo<RowSelectionOptions>(() => {
     return {
@@ -1401,6 +1452,7 @@ export const TracksGrid = ({
         getRowStyle={getRowStyle}
         initialState={restoredState}
         onStateUpdated={onStateUpdate0}
+        onColumnResized={keepFlexAfterResize}
         columnDefs={columnDefs}
         // Keep columns the user moved where they are when the definitions change.
         maintainColumnOrder
