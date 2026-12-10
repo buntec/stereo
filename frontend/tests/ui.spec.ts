@@ -921,20 +921,10 @@ test("column customizations survive crossing the compact breakpoint", async ({
   await page.getByRole("menuitemcheckbox", { name: "Spotify ID" }).click();
   await page.keyboard.press("Escape");
   await expect.poll(async () => (await saved()).hidden).not.toContain("sp_id");
-  // Title's width is saved as its flex: it fills the grid with Artist and Label. The
-  // widths of flex columns follow the viewport, so only their flex is compared below.
-  const settings = ({
-    title,
-    plays,
-    hidden,
-  }: Awaited<ReturnType<typeof saved>>) => ({
-    titleFlex: title.flex,
-    plays,
-    hidden,
-  });
-  const before = settings(await saved());
-  expect(before.titleFlex).toBeGreaterThan(200);
-  expect(before.plays.flex).toBeUndefined();
+  // The grid scrolls sideways at this width, so Title keeps the width it was dragged to.
+  const before = await saved();
+  expect(before.title.flex).toBeUndefined();
+  expect(before.title.width).toBeGreaterThan(200);
   expect(before.plays.width).toBe(160);
 
   for (const width of [390, 1440]) {
@@ -944,7 +934,7 @@ test("column customizations survive crossing the compact breakpoint", async ({
       .poll(async () => widthOf("yt_id"))
       .toBe(width === 390 ? 120 : 136);
     // ...and leaves the user's settings alone.
-    expect(settings(await saved())).toEqual(before);
+    expect(await saved()).toEqual(before);
   }
 });
 
@@ -1057,6 +1047,133 @@ test("a saved state with fixed free-text widths loads filling the grid", async (
   expect((await widthOf("artists")) / title).toBeCloseTo(2 / 3, 1);
   expect((await widthOf("label")) / title).toBeCloseTo(1 / 2, 1);
   expect(await widthOf("play_count")).toBe(140);
+});
+
+// Helpers for the free-text column tests below.
+const columnHelpers = (page: Page) => {
+  const header = (colId: string) =>
+    page.locator(`.ag-header-cell[col-id="${colId}"]`);
+  const widthOf = async (colId: string) =>
+    (await header(colId).boundingBox())!.width;
+  const drag = async (colId: string, by: number) => {
+    const handle = header(colId).locator(".ag-header-cell-resize");
+    const box = (await handle.boundingBox())!;
+    const y = box.y + box.height / 2;
+    await page.mouse.move(box.x + box.width / 2, y);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2 + by, y, { steps: 5 });
+    await page.mouse.up();
+  };
+  const savedFlex = async () => {
+    const state = await page.evaluate(() =>
+      JSON.parse(localStorage.getItem("stereo_app_grid_state_v2") ?? "{}"),
+    );
+    const sizing = (colId: string) =>
+      state.columnSizing?.columnSizingModel?.find(
+        (s: { colId: string }) => s.colId === colId,
+      );
+    return {
+      flex: ["title", "artists", "label"].map(
+        (colId): number | undefined => sizing(colId)?.flex,
+      ),
+      plays: sizing("play_count")?.width as number | undefined,
+    };
+  };
+  const fills = () =>
+    expect
+      .poll(async () => {
+        const { columns, grid } = await gridColumnsEnd(page);
+        return Math.abs(grid - columns);
+      })
+      .toBeLessThan(2);
+  return { header, widthOf, drag, savedFlex, fills };
+};
+
+test("dragging a fixed column of a cramped grid keeps the free-text proportions", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1600, height: 844 });
+  await openApp(page);
+  const { header, widthOf, drag, savedFlex, fills } = columnHelpers(page);
+  await drag("title", 100);
+  await expect
+    .poll(async () => {
+      const [title, artists] = (await savedFlex()).flex;
+      return (title ?? 0) - (artists ?? 0);
+    })
+    .toBeGreaterThan(50);
+  const weights = (await savedFlex()).flex;
+  const widths = async () =>
+    Promise.all(["title", "artists", "label"].map(widthOf));
+  const before = await widths();
+
+  // At the free-text columns' minimum widths, widen Plays.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(async () => widthOf("title")).toBe(100);
+  await page
+    .locator(".grid .ag-body-horizontal-scroll-viewport")
+    .evaluate((e) => (e.scrollLeft = e.scrollWidth));
+  const plays = await widthOf("play_count");
+  await drag("play_count", 45);
+  await expect.poll(async () => (await savedFlex()).plays).toBe(plays + 45);
+
+  // With room again, the free-text columns have their proportions from before.
+  await page.setViewportSize({ width: 1600, height: 844 });
+  await expect(header("title")).toBeVisible();
+  await fills();
+  await expect.poll(async () => (await savedFlex()).flex).toEqual(weights);
+  // Title is still the widest (Plays' 45px come out of it, the others being at their
+  // minimums).
+  const after = await widths();
+  expect(after[0] - after[1]).toBeGreaterThan(before[0] - before[1] - 50);
+  expect(after[0] - after[1]).toBeGreaterThan(50);
+});
+
+test("a free-text column dragged wider in a cramped grid keeps its width", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openApp(page);
+  const { widthOf, drag, fills } = columnHelpers(page);
+  await expect.poll(async () => widthOf("title")).toBe(100);
+  await drag("title", 55);
+  await expect.poll(async () => widthOf("title")).toBe(155);
+  // Still after the drag has settled.
+  await page.waitForTimeout(200);
+  expect(await widthOf("title")).toBe(155);
+  expect(await widthOf("artists")).toBe(100);
+
+  // With room, the three fill the grid in the proportions the drag left.
+  await page.setViewportSize({ width: 1600, height: 844 });
+  await fills();
+  const title = await widthOf("title");
+  expect(title).toBeGreaterThan(155);
+  expect((await widthOf("artists")) / title).toBeCloseTo(100 / 155, 1);
+  expect((await widthOf("label")) / title).toBeCloseTo(100 / 155, 1);
+});
+
+test("free-text columns a saved state lacks get their default flex", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    if (localStorage.getItem("stereo_app_grid_state_v2")) return;
+    localStorage.setItem(
+      "stereo_app_grid_state_v2",
+      JSON.stringify({
+        columnSizing: { columnSizingModel: [{ colId: "title", width: 300 }] },
+        columnVisibility: { hiddenColIds: ["bp_id", "sp_id", "mb_id"] },
+      }),
+    );
+  });
+  await page.setViewportSize({ width: 1920, height: 844 });
+  await openApp(page);
+  const { widthOf, fills } = columnHelpers(page);
+  await fills();
+  expect(await widthOf("title")).toBe(300);
+  expect((await widthOf("label")) / (await widthOf("artists"))).toBeCloseTo(
+    2 / 3,
+    1,
+  );
 });
 
 for (const width of [320, 390]) {

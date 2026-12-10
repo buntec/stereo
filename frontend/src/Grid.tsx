@@ -48,6 +48,9 @@ import {
   type GridState,
   type StateUpdatedEvent,
   type ColumnResizedEvent,
+  type GridSizeChangedEvent,
+  type GridApi,
+  type Column,
 } from "ag-grid-community";
 
 import { AllCommunityModule, ModuleRegistry } from "ag-grid-community";
@@ -109,11 +112,11 @@ const compactWidth = (width: number): ColDef => ({
   suppressAutoSize: true,
 });
 
-// Free-text columns share whatever space the other columns leave. They are resizable;
-// resizing one takes space from the flex columns to its right. ag-Grid then gives the
-// resized column, and every flex column to its left, a fixed width, so `keepFlexAfterResize`
-// turns their widths back into flex values once the drag ends: they keep the user's
-// proportions and still fill the grid on a wider screen.
+// Free-text columns share whatever space the other columns leave, in proportion to their
+// flex. They are resizable; resizing one takes space from the flex columns to its right.
+// ag-Grid then gives the resized column (and may give flex columns to its left) a fixed
+// width, so `keepFlexAfterResize` turns them back into flex columns once the drag ends:
+// they keep the user's proportions and still fill the grid on a wider screen.
 const flexWidth = (flex: number): ColDef => ({
   initialFlex: flex,
   minWidth: 120,
@@ -121,22 +124,109 @@ const flexWidth = (flex: number): ColDef => ({
 
 const isFlexColumn = (c: ColDef) => !!c.initialFlex;
 
-// Only for a finished drag: applying the state fires further (API-sourced) resize events,
-// which are ignored here.
+// Per grid: the free-text columns' weights (their flex, or the width of one kept fixed) as
+// last seen outside a drag, for a drag of another column that takes their flex away.
+const flexWeights = new WeakMap<
+  GridApi<ITrack>,
+  { weights?: Map<string, number>; dragging: boolean; cramped?: boolean }
+>();
+
+const flexColumnsOf = (api: GridApi<ITrack>) =>
+  api.getColumns()?.filter((c) => isFlexColumn(c.getColDef())) ?? [];
+
+const currentWeights = (columns: Column[]) =>
+  new Map(
+    columns.map((c) => [c.getColId(), c.getFlex() ?? c.getActualWidth()]),
+  );
+
+// Whether the other columns leave the free-text ones less than their minimum widths: the
+// grid scrolls sideways, and flex would hold every free-text column at its minimum.
+const flexColumnsCramped = (api: GridApi<ITrack>, columns: Column[]) => {
+  const { left, right } = api.getHorizontalPixelRange();
+  const fixed = api
+    .getAllDisplayedColumns()
+    .filter((c) => !isFlexColumn(c.getColDef()))
+    .reduce((sum, c) => sum + c.getActualWidth(), 0);
+  const minimums = columns
+    .filter((c) => c.isVisible())
+    .reduce((sum, c) => sum + (c.getMinWidth() ?? 0), 0);
+  return right - left - fixed < minimums;
+};
+
+const applyWeights = (
+  api: GridApi<ITrack>,
+  weights: Map<string, number>,
+  only?: (colId: string) => boolean,
+) => {
+  const state = [...weights]
+    .filter(([colId]) => !only || only(colId))
+    .map(([colId, flex]) => ({ colId, flex }));
+  // Applying only some leaves the rest fixed until `refitFlexColumns`.
+  flexWeights.set(api, { weights, dragging: false, cramped: !!only });
+  if (state.length) api.applyColumnState({ state });
+};
+
+// Only a finished drag is converted. Applying the state fires further (API-sourced) resize
+// events, which just record the weights.
 const keepFlexAfterResize = (ev: ColumnResizedEvent<ITrack>) => {
-  if (!ev.finished || ev.source !== "uiColumnResized") return;
-  const state = ev.api
-    .getColumns()
-    ?.filter((c) => isFlexColumn(c.getColDef()))
-    .map((c) => ({ colId: c.getColId(), flex: c.getActualWidth() }));
-  if (state?.length) ev.api.applyColumnState({ state });
+  const { api } = ev;
+  const entry = flexWeights.get(api) ?? { dragging: false };
+  const columns = flexColumnsOf(api);
+  if (ev.source !== "uiColumnResized") {
+    if (!entry.dragging && !entry.cramped) {
+      flexWeights.set(api, { ...entry, weights: currentWeights(columns) });
+    }
+    return;
+  }
+  if (!ev.finished) {
+    flexWeights.set(api, { ...entry, dragging: true });
+    return;
+  }
+  const lostFlex = columns.filter((c) => c.getFlex() == null);
+  if (!lostFlex.length) {
+    flexWeights.set(api, { ...entry, dragging: false });
+    return;
+  }
+  // The dragged column comes first, before any columns the drag reflowed.
+  const dragged = ev.columns?.[0];
+  if (!dragged || !isFlexColumn(dragged.getColDef())) {
+    // Another column's drag took the free-text columns' flex: give them back their
+    // weights, rather than widths that may only be their minimums.
+    applyWeights(api, entry.weights ?? currentWeights(columns));
+    return;
+  }
+  // A free-text column's drag sets their proportions to their widths now.
+  const weights = new Map(
+    columns.map((c) => [c.getColId(), c.getActualWidth()]),
+  );
+  if (flexColumnsCramped(api, columns)) {
+    // Flex would put the dragged column back at its minimum: keep its width, and the
+    // others' flex, until the grid has room (`refitFlexColumns`).
+    const fixed = new Set(lostFlex.map((c) => c.getColId()));
+    applyWeights(api, weights, (colId) => !fixed.has(colId));
+  } else {
+    applyWeights(api, weights);
+  }
+};
+
+// Free-text columns kept at a fixed width in a cramped grid flex again, with the weights
+// of the drag, once the columns fit.
+const refitFlexColumns = ({ api }: GridSizeChangedEvent<ITrack>) => {
+  const entry = flexWeights.get(api);
+  if (!entry?.cramped || !entry.weights) return;
+  const { left, right } = api.getHorizontalPixelRange();
+  const used = api
+    .getAllDisplayedColumns()
+    .reduce((sum, c) => sum + c.getActualWidth(), 0);
+  if (used <= right - left) applyWeights(api, entry.weights);
 };
 
 // Restoring a saved state clears the flex of every column its sizing doesn't list, so the
-// flex columns it lacks get their defaults back. A flex column saved with a fixed width
-// (resized before `keepFlexAfterResize`, or auto-sized) becomes flex again, with its width
-// as the flex value. The saved flex columns' widths give the pixels per flex unit to put
-// all of them on the same scale.
+// free-text columns it lacks get their default flex back. Those then fill the grid, so the
+// others keep any fixed width they were saved with. Otherwise a free-text column saved with
+// a fixed width (resized before `keepFlexAfterResize`, or kept fixed in a cramped grid)
+// becomes flex again, with its width as the flex value, and the saved flex values are put
+// on the same scale by the pixels per flex unit their widths show.
 const restoreFlexColumns = (state: GridState, colDefs: ColDef[]): GridState => {
   const saved = state.columnSizing?.columnSizingModel ?? [];
   const defaultFlex = new Map(
@@ -144,37 +234,33 @@ const restoreFlexColumns = (state: GridState, colDefs: ColDef[]): GridState => {
       c.field && c.initialFlex ? [[c.field, c.initialFlex] as const] : [],
     ),
   );
+  const savedIds = new Set(saved.map((s) => s.colId));
+  const missing = [...defaultFlex]
+    .filter(([colId]) => !savedIds.has(colId))
+    .map(([colId, flex]) => ({ colId, flex }));
   const flexSaved = saved.filter((s) => defaultFlex.has(s.colId));
-  const pinned = flexSaved.filter((s) => s.flex == null && s.width);
-  // Pixels per flex unit, only needed when fixed widths are mixed with flex values (or
-  // defaults): from the saved flex columns' widths, else from the fixed ones' defaults.
+  const fixed = flexSaved.some((s) => s.flex == null && s.width);
+  if (missing.length || !fixed) {
+    return {
+      ...state,
+      columnSizing: { columnSizingModel: [...saved, ...missing] },
+    };
+  }
   const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
   const flexed = flexSaved.filter((s) => s.flex && s.width);
-  const [widths, flexes] = flexed.length
-    ? [flexed.map((s) => s.width ?? 0), flexed.map((s) => s.flex ?? 0)]
-    : [
-        pinned.map((s) => s.width ?? 0),
-        pinned.map((s) => defaultFlex.get(s.colId) ?? 0),
-      ];
-  const pxPerFlex = sum(flexes) ? sum(widths) / sum(flexes) : 1;
-  const scale = (flex: number) => (pinned.length ? flex * pxPerFlex : flex);
-  const savedIds = new Set(saved.map((s) => s.colId));
-  const model = [
-    ...saved.map((s) =>
-      !defaultFlex.has(s.colId)
-        ? s
-        : s.flex == null
-          ? s.width
-            ? { ...s, flex: s.width }
-            : s
-          : { ...s, flex: scale(s.flex) },
-    ),
-    ...colDefs.flatMap((c) =>
-      c.field && c.initialFlex && !savedIds.has(c.field)
-        ? [{ colId: c.field, flex: scale(c.initialFlex) }]
-        : [],
-    ),
-  ];
+  const flexTotal = sum(flexed.map((s) => s.flex ?? 0));
+  const pxPerFlex = flexTotal
+    ? sum(flexed.map((s) => s.width ?? 0)) / flexTotal
+    : 1;
+  const model = saved.map((s) =>
+    !defaultFlex.has(s.colId)
+      ? s
+      : s.flex == null
+        ? s.width
+          ? { ...s, flex: s.width }
+          : s
+        : { ...s, flex: s.flex * pxPerFlex },
+  );
   return { ...state, columnSizing: { columnSizingModel: model } };
 };
 
@@ -1018,6 +1104,7 @@ export const SearchResultsGrid = ({
         context={context}
         onSelectionChanged={onSelectionChanged}
         onColumnResized={keepFlexAfterResize}
+        onGridSizeChanged={refitFlexColumns}
       />
       <GridScrollButtons
         showTop={scrolledDown}
@@ -1453,6 +1540,7 @@ export const TracksGrid = ({
         initialState={restoredState}
         onStateUpdated={onStateUpdate0}
         onColumnResized={keepFlexAfterResize}
+        onGridSizeChanged={refitFlexColumns}
         columnDefs={columnDefs}
         // Keep columns the user moved where they are when the definitions change.
         maintainColumnOrder
