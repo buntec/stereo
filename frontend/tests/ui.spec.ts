@@ -1143,13 +1143,49 @@ test("a free-text column dragged wider in a cramped grid keeps its width", async
   expect(await widthOf("title")).toBe(155);
   expect(await widthOf("artists")).toBe(100);
 
-  // With room, the three fill the grid in the proportions the drag left.
+  // Title's weight is its 155px, Artist's and Label's their default 3:2 on the scale
+  // their 100px gave them (Artist 120, Label 80).
   await page.setViewportSize({ width: 1600, height: 844 });
+  await expect.poll(async () => widthOf("title")).toBeGreaterThan(155);
   await fills();
   const title = await widthOf("title");
-  expect(title).toBeGreaterThan(155);
-  expect((await widthOf("artists")) / title).toBeCloseTo(100 / 155, 1);
-  expect((await widthOf("label")) / title).toBeCloseTo(100 / 155, 1);
+  expect((await widthOf("artists")) / title).toBeCloseTo(120 / 155, 1);
+  expect((await widthOf("label")) / title).toBeCloseTo(80 / 155, 1);
+});
+
+test("a free-text column dragged wider in a cramped grid keeps its width after a reload", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 844 });
+  await openApp(page);
+  const { widthOf, drag, fills } = columnHelpers(page);
+  await expect.poll(async () => widthOf("title")).toBe(120);
+  await drag("title", 80);
+  await expect.poll(async () => widthOf("title")).toBe(200);
+  await expect
+    .poll(async () => {
+      const state = await page.evaluate(() =>
+        JSON.parse(localStorage.getItem("stereo_app_grid_state_v2") ?? "{}"),
+      );
+      return state.columnSizing?.columnSizingModel?.find(
+        (s: { colId: string }) => s.colId === "title",
+      )?.width;
+    })
+    .toBe(200);
+
+  await page.reload();
+  await expect.poll(async () => widthOf("title")).toBe(200);
+  expect(await widthOf("artists")).toBe(120);
+
+  // With room, the three fill the grid in proportions that keep Title wider.
+  await page.setViewportSize({ width: 2000, height: 844 });
+  await expect.poll(async () => widthOf("title")).toBeGreaterThan(250);
+  await fills();
+  // Artist and Label keep their default proportions (3:2).
+  expect((await widthOf("label")) / (await widthOf("artists"))).toBeCloseTo(
+    2 / 3,
+    1,
+  );
 });
 
 test("resetting the columns drops a cramped drag's proportions", async ({
