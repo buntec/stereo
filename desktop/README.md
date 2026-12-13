@@ -9,6 +9,11 @@ packages it with a release backend under `desktop/src-tauri/target/release/bundl
 `cd desktop && bun run build -- --bundles dmg` after `just desktop-build`. `just desktop-check`
 lints and tests the launcher.
 
+## Launcher
+
+The `stereo-desktop` crate in `src-tauri/src/lib.rs` identifies Stereo through `/info`
+and falls back to the page title for older backends.
+
 **Which backend.** Two backends on the same data directory would race each other's database
 writes and git syncs, so a `stereo` locks its data directory (`stereo.lock` in it) before it
 touches a collection, and once it listens writes its port to `stereo.port` there; another `stereo`
@@ -35,9 +40,12 @@ localStorage (grid state, settings), across launches.
 **One instance.** Launching the app again, e.g. a development build while a packaged one runs,
 focuses the window of the one already running: the backend it started stops when it quits.
 
-**Quitting** sends the backend `SIGTERM`, as Ctrl-C would, and waits up to 20 s for it to exit
+**Quitting on Unix** sends the backend `SIGTERM`, as Ctrl-C would, and waits up to 20 s for it to exit
 (with `--tailscale` it removes its `tailscale serve` route first) before killing what is left of
 its process group, such as yt-dlp downloads.
+
+Give the backend's child processes null stdin. On Windows a child that inherits the
+launcher pipe can prevent shutdown while the backend reads stdin.
 
 **WebSocket token.** A backend with `--ws-token` (`STEREO_WS_TOKEN`) wants it from the UI too, and
 the webview's storage doesn't share the token a browser kept. The app checks, with a WebSocket
@@ -46,10 +54,14 @@ app's own `STEREO_WS_TOKEN` (which its bundled backend inherits), the token last
 app, and on macOS the launchd service's (from its plist). Failing those, the start page asks for
 it; the app checks it and keeps it in its config directory.
 
+The launcher intercepts the start-page form in `on_navigation` and passes the
+accepted token to the UI in the `#stereo-token=` URL fragment.
+
 **PATH.** Apps opened from the Finder or Dock get a minimal `PATH`, without e.g. Homebrew's
 yt-dlp, so on macOS the backend gets the `PATH` of the user's login shell.
 
-**Links** to other sites, and new windows, open in the default browser.
+**Links.** `on_navigation` and `on_new_window` open external links in the default
+browser. The Beatport dialog uses `openInBrowser`.
 
 **Beatport** is connected from Stereo in a browser: it reads the browser's cookies, found by its
 User-Agent, which the app's webview doesn't share, and Cloudflare's clearance only works with the
@@ -59,9 +71,10 @@ window gets focus again. **YouTube** connects from the app: with no browser to g
 looks for a login in every browser, and offers the ones it finds to pick from. Spotify connects
 from the app as from a browser.
 
-**Title bar.** On macOS the page reaches up under a transparent title bar, so the background
-artwork fills the whole window: the start page, and the UI of a Stereo whose `/info` lists the
-`title-bar-overlay` feature, which keeps the title bar's strip clear (the app sets `data-title-bar`
+**Title bar.** On macOS, `TitleBarStyle::Overlay` lets the page draw under a transparent
+title bar. The `.stereo-app` layout reserves the strip for window controls. The background
+artwork fills the whole window on the start page and in the UI when `/info` lists the
+`title-bar-overlay` feature (the app sets `data-title-bar`
 on the page's root element: `overlay`, or `hidden` in full screen). An older Stereo's UI, which
 doesn't, gets the native title bar. The strip moves the window, and a double-click on it does what
 System Settings says (Desktop & Dock: zoom, minimize or nothing), from a script the app runs in
@@ -69,6 +82,11 @@ each page (`src-tauri/src/title_bar.rs`). That takes the only IPC the pages may 
 zooming and minimizing the window (`capabilities/default.json`).
 
 The app sets `window.__STEREO_DESKTOP__`; the UI checks it with `inDesktopApp` (`Utils.tsx`).
+
+## Packaging
+
+The justfile and release workflow copy the sidecar into `src-tauri/binaries/`.
+`just bump` versions both crates.
 
 Each target architecture needs its own bundled `stereo` binary. The release workflow
 (`.github/workflows/release.yml`) builds the app on each platform it builds `stereo` for, and

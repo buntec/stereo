@@ -1,0 +1,69 @@
+# Playback
+
+## Audio downloads, cache and analysis
+
+- **`audio.rs`** — `GET`/`HEAD /audio/{yt_id}?key=…` downloads the track's audio with yt-dlp
+  on first request and serves it from a size-limited cache with Range support; concurrent
+  requests share one download, failures that may go away (403s from YouTube, network errors)
+  are retried twice, and failures are remembered for a few minutes (30 s for those).
+
+  Download progress (parsed from yt-dlp's `--progress-template` output) is broadcast to every
+  WebSocket session as `MsgServer::AudioDownload`, with a snapshot of unfinished downloads on
+  connect; while the playing track downloads, the footer's waveform shows it (filling up, or
+  pulsing until the size is known).
+
+  Without a runnable yt-dlp there's no audio key, and the client explains that playback needs
+  it. The key is random per process and only sent to authenticated WebSocket clients in
+  `BackendInfo`, since `<audio>` can't send the WS token; it also keeps other sites from
+  triggering downloads.
+
+  The cache lives in the OS cache dir (`Settings::audio_cache_dir`), not the data dir, which
+  holds the synced git repos.
+
+  Sessions also get the cached ids on connect (`AudioCached`), evictions (`AudioEvicted`) and
+  how full the cache is after each download (`AudioCacheUsage`, the nav bar's
+  `AudioCacheMeter.tsx`); `DownloadAudio` forces a download (retrying a remembered failure).
+
+  `GetWaveform` returns a track's loudness overview, its beats (`beats.rs`: bass and high-band
+  onsets, tempo by autocorrelation, beats by dynamic programming) and their tempo
+  (`beats::tempo`, fitted over the whole track to a fraction of a BPM; computed from the
+  cached beats on each request), decoded with Symphonia (`waveform.rs`, AAC/MP4 only; it skips
+  the MP4 edit list's priming samples itself, which Symphonia doesn't) on first request and
+  cached in the cache dir's `waveforms/`.
+
+## Playback engine
+
+- **Playback.** `AudioPlayback.ts` implements `PlaybackEngine` (`Playback.ts`) with
+  one reused `<audio>` element. Its `ended` handler advances playback, so
+  `PlaybackEvents.nextId` must agree with the reducer's `play-next-track` logic.
+  It prefetches with `HEAD` and stops after three consecutive playback failures.
+  `VolumeControl` squares the stored slider level for a perceptual scale. On iOS
+  the browser manages volume, so Stereo offers mute. `useCanSetVolume` reads the
+  probe after WebKit has had time to revert it. Register Media Session handlers
+  again on `playing` and when the page becomes visible, clearing `seekbackward`
+  and `seekforward` each time so iOS shows previous and next. Keep playback on
+  the audio element so a YouTube iframe cannot override these handlers in WebKit.
+
+## Progress and waveforms
+
+- **Playback UI.** `AudioCache.ts` is an external store, fed by `audio-*` messages
+  in `App.tsx`'s `wsOnMessage`. Each `AudioCacheButton` subscribes to its own
+  track. `PlaybackProgress.tsx` owns the footer's once-a-second position updates
+  and wraps `Waveform.tsx` with data from `useWaveform.ts`. `rowProgress.ts` applies
+  position inline to the playing row's elements, and `getRowStyle` to rows rendered
+  in between, at zero for a track other than the one last sampled. Keeping these updates out of the reducer, off the document root and
+  out of stylesheets (WebKit restyles the whole page on any rule change, some 90 ms)
+  prevents beat animation and disco ball stalls. `App.css` sets `min-height: 0` on
+  Astryx's layout to avoid relaying out the grid on every change.
+
+## Tempo
+
+- **Tempo.** `BpmCheck.tsx` offers to save the measured BPM when the stored value
+  is missing or differs by more than 0.5 BPM, allowing for half or double time
+  (`tempo.ts`). `get-collection-track` and `update-bpm` both name the open
+  collection. Recheck after switching collections and dismiss the old toast.
+  Dismissals persist in localStorage. `TapTempo.tsx` (also Shift+T) compares taps,
+  measured tempo and metadata. The taps live in `tapTempo.ts`, an external store.
+  It fits the taps by least squares and resets on a new track or a two-second pause.
+
+See [visual effects](frontend.md#visual-effects) for beat-driven animation.
