@@ -44,6 +44,11 @@ focuses the window of the one already running: the backend it started stops when
 before killing what is left of its process group. The backend stops its separate yt-dlp
 process groups and, with `--tailscale`, removes its `tailscale serve` route before exiting.
 
+**Quitting on Windows** ends the backend and everything it started at once, through the shell
+plugin's job object. Unfinished downloads' temporary directories stay until the next start
+deletes them, and a `tailscale serve` route isn't removed. If the app crashes, the backend sees
+its stdin close, stops its downloads and deletes their directories itself.
+
 Give the backend's child processes null stdin. On Windows a child that inherits the
 launcher pipe can prevent shutdown while the backend reads stdin.
 

@@ -72,6 +72,16 @@ symphonia = { version = "0.6", default-features = false, features = ["aac", "iso
 # Ends the process group of a desktop app's backend (`--exit-with-stdin`) when the app is gone.
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# Job objects, to stop yt-dlp with the processes it starts.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 # Decoding a track for its waveform takes many seconds unoptimized; optimize the decoder in debug
 # builds too.
 [profile.dev.package.symphonia-core]

@@ -47,6 +47,8 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
+#[cfg(windows)]
+use crate::job_object::{JobObject, CREATION_FLAGS};
 use crate::{message::AudioDownloadStatus, settings::Settings, waveform};
 
 /// Extensions yt-dlp may produce for the requested formats, with their Content-Type.
@@ -893,6 +895,13 @@ impl AudioCache {
         let mut command = tokio::process::Command::new(&self.yt_dlp);
         #[cfg(unix)]
         command.process_group(0);
+        // The standalone yt-dlp extracts itself (30 MB) into the temporary directory and leaves
+        // that behind when killed. Here it's deleted along with the download.
+        #[cfg(windows)]
+        command
+            .creation_flags(CREATION_FLAGS)
+            .env("TMP", tmp.path())
+            .env("TEMP", tmp.path());
         let mut child = command
             .arg("--ignore-config")
             .args(["--no-playlist", "--no-mtime", "--quiet"])
@@ -913,8 +922,11 @@ impl AudioCache {
             .kill_on_drop(true)
             .spawn()
             .context("can't run yt-dlp")?;
-        // Keep the group id even if the wrapper exits before its pipes close.
-        let pid = child.id().context("no yt-dlp process id")?;
+        // Keep the group id or job even if the wrapper exits before its pipes close.
+        #[cfg(unix)]
+        let group = child.id().context("no yt-dlp process id")?;
+        #[cfg(windows)]
+        let group = JobObject::start(&child).context("can't run yt-dlp in a job")?;
         let stdout = child.stdout.take().context("no yt-dlp stdout")?;
         let mut stderr_pipe = child.stderr.take().context("no yt-dlp stderr")?;
 
@@ -939,11 +951,15 @@ impl AudioCache {
         let (_, stderr, status) = tokio::select! {
             result = async { tokio::join!(progress, stderr, child.wait()) } => result,
             _ = cancel.cancelled() => {
-                stop_transfer(&mut child, pid).await;
+                stop_transfer(&mut child, &group).await;
+                #[cfg(windows)]
+                remove_download_dir(tmp.path()).await;
                 anyhow::bail!("cancelled");
             }
             _ = deadline => {
-                stop_transfer(&mut child, pid).await;
+                stop_transfer(&mut child, &group).await;
+                #[cfg(windows)]
+                remove_download_dir(tmp.path()).await;
                 anyhow::bail!("yt-dlp timed out");
             }
         };
@@ -1142,8 +1158,8 @@ impl AudioCache {
 /// A standalone yt-dlp can be a bootloader waiting for the actual downloader.
 /// Allow it to clean up its extracted files, then stop any remaining helpers.
 #[cfg(unix)]
-async fn stop_transfer(child: &mut tokio::process::Child, pid: u32) {
-    let group = pid as libc::pid_t;
+async fn stop_transfer(child: &mut tokio::process::Child, pid: &u32) {
+    let group = *pid as libc::pid_t;
     let signal = |sig| unsafe { libc::killpg(group, sig) };
     for sig in [libc::SIGTERM, libc::SIGKILL] {
         signal(sig);
@@ -1160,13 +1176,30 @@ async fn stop_transfer(child: &mut tokio::process::Child, pid: u32) {
 }
 
 #[cfg(windows)]
-async fn stop_transfer(child: &mut tokio::process::Child, pid: u32) {
-    let _ = tokio::process::Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .stdin(Stdio::null())
-        .output()
-        .await;
+async fn stop_transfer(child: &mut tokio::process::Child, job: &JobObject) {
+    let _ = job.terminate();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !job.is_empty().unwrap_or(true) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let _ = child.kill().await;
+}
+
+/// Deletes the temporary directory of a stopped download. Windows closes the files of a killed
+/// process a little after it leaves the job, and can't delete them before.
+#[cfg(windows)]
+async fn remove_download_dir(dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while let Err(e) = tokio::fs::remove_dir_all(dir).await {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return;
+        }
+        if Instant::now() >= deadline {
+            tracing::warn!("Can't delete {}: {e}", dir.display());
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The id of the track whose audio is at `path`, if it's a cached audio file.
@@ -1321,6 +1354,7 @@ mod tests {
         path.display().to_string()
     }
 
+    #[cfg(unix)]
     const WRITE_OUTPUT: &str = r#"
 echo run >> "$(dirname "$0")/runs"
 while [ "$#" -gt 0 ]; do
@@ -1767,7 +1801,6 @@ esac
         assert!(cache.scheduler.lock().unwrap().wanted.is_empty());
     }
 
-    #[cfg(unix)]
     mod scheduling {
         use super::*;
 
@@ -1787,12 +1820,11 @@ esac
             dir: tempfile::TempDir,
         }
 
-        impl SlowDownloads {
-            async fn new() -> Self {
-                let dir = tempfile::tempdir().unwrap();
-                let tool = fake_yt_dlp(
-                    dir.path(),
-                    r#"
+        #[cfg(unix)]
+        fn slow_yt_dlp(dir: &Path) -> String {
+            fake_yt_dlp(
+                dir,
+                r#"
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--output" ]; then out="$2"; fi
   url="$1"
@@ -1814,7 +1846,73 @@ echo "$$" >> "$id.started"
 while [ ! -f "$id.go" ] && [ -d "${out%/*}" ]; do sleep 0.02; done
 printf audio > "${out%/*}/audio.m4a"
 "#,
-                );
+            )
+        }
+
+        /// The batch file is a wrapper as well, so a download with a helper is a
+        /// tree of three. The helper keeps a file in the download directory open.
+        #[cfg(windows)]
+        fn slow_yt_dlp(dir: &Path) -> String {
+            std::fs::write(
+                dir.join("slow.ps1"),
+                r#"
+$out = Split-Path $args[[array]::IndexOf($args, '--output') + 1]
+$id = "$PSScriptRoot\$(($args[-1] -split '=')[-1])"
+# Where the standalone yt-dlp would extract itself.
+if ($env:TMP -ne $out -or $env:TEMP -ne $out) { exit 1 }
+if (Test-Path "$id.wrapper") {
+  Start-Process powershell -NoNewWindow -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\helper.ps1`" `"$id`" `"$out\audio.m4a.part`""
+  while (-not (Test-Path "$id.ready")) { Start-Sleep -Milliseconds 10 }
+  [IO.File]::AppendAllText("$id.started", "$PID`n")
+  if (Test-Path "$id.orphan") { exit 0 }
+  Start-Sleep 60
+  exit 1
+}
+[IO.File]::AppendAllText("$id.started", "$PID`n")
+while (-not (Test-Path "$id.go") -and (Test-Path $out)) { Start-Sleep -Milliseconds 20 }
+[IO.File]::WriteAllText("$out\audio.m4a", 'audio')
+"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("helper.ps1"),
+                r#"
+$file = [IO.File]::Create($args[1])
+[IO.File]::WriteAllText("$($args[0]).child", "$PID")
+[IO.File]::WriteAllText("$($args[0]).ready", '')
+Start-Sleep 60
+$file.Close()
+"#,
+            )
+            .unwrap();
+            let path = dir.join("yt-dlp.cmd");
+            std::fs::write(
+                &path,
+                "@powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0slow.ps1\" %*\r\n",
+            )
+            .unwrap();
+            path.display().to_string()
+        }
+
+        #[cfg(unix)]
+        fn is_running(pid: u32) -> bool {
+            unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        }
+
+        #[cfg(windows)]
+        fn is_running(pid: u32) -> bool {
+            let filter = format!("PID eq {pid}");
+            let output = std::process::Command::new("tasklist")
+                .args(["/NH", "/FO", "CSV", "/FI", &filter])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+        }
+
+        impl SlowDownloads {
+            async fn new() -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let tool = slow_yt_dlp(dir.path());
                 let cache = Arc::new(
                     AudioCache::new(dir.path().into(), u64::MAX, tool)
                         .await
@@ -1824,7 +1922,7 @@ printf audio > "${out%/*}/audio.m4a"
             }
 
             async fn until(&self, mut condition: impl FnMut() -> bool) {
-                tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::time::timeout(Duration::from_secs(30), async {
                     while !condition() {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
@@ -1889,12 +1987,8 @@ printf audio > "${out%/*}/audio.m4a"
                         self.dir.path().join(format!("{}.{suffix}", id(n))),
                     )
                     .unwrap();
-                    let pid: libc::pid_t = pid.trim().parse().unwrap();
-                    assert_ne!(
-                        unsafe { libc::kill(pid, 0) },
-                        0,
-                        "{suffix} {pid} still running"
-                    );
+                    let pid = pid.trim().parse().unwrap();
+                    assert!(!is_running(pid), "{suffix} {pid} still running");
                 }
             }
 
@@ -1906,6 +2000,7 @@ printf audio > "${out%/*}/audio.m4a"
             }
         }
 
+        #[cfg(unix)]
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn current_always_gets_the_only_free_slot_on_a_new_queue() {
             let slow = SlowDownloads::new().await;
@@ -1978,6 +2073,7 @@ printf audio > "${out%/*}/audio.m4a"
             slow.finish(&[3]).await;
         }
 
+        #[cfg(unix)]
         #[tokio::test]
         async fn dropping_during_backoff_clears_progress_without_retry_or_failure() {
             let slow = SlowDownloads::new().await;
@@ -2020,6 +2116,32 @@ exit 1
             slow.use_wrapper(3);
             // Trigger the timeout only once both processes have announced themselves.
             let deadline = slow.started(&[3]);
+            let error = slow
+                .cache
+                .download_once(&id(3), deadline, &CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "yt-dlp timed out");
+            slow.assert_stopped(3);
+            slow.finish(&[]).await;
+        }
+
+        #[cfg(windows)]
+        #[tokio::test]
+        async fn stops_a_child_that_outlives_its_wrapper() {
+            let slow = SlowDownloads::new().await;
+            slow.use_wrapper(3);
+            std::fs::write(slow.dir.path().join(format!("{}.orphan", id(3))), "").unwrap();
+            let deadline = async {
+                slow.started(&[3]).await;
+                let path = slow.dir.path().join(format!("{}.started", id(3)));
+                let pid = std::fs::read_to_string(path)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                slow.until(|| !is_running(pid)).await;
+            };
             let error = slow
                 .cache
                 .download_once(&id(3), deadline, &CancellationToken::new())
@@ -2192,6 +2314,7 @@ exit 1
         }
     }
 
+    #[cfg(unix)]
     async fn wait_for_status(
         updates: &mut broadcast::Receiver<CacheEvent>,
         status: AudioDownloadStatus,
