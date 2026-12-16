@@ -247,6 +247,7 @@ async fn forward_audio_cache(
 /// the session spawned. Slow work (network, git) runs in spawned tasks so the loop stays
 /// responsive, while any session-state changes it implies still happen in order on the loop.
 enum SessionEvent {
+    Disconnected,
     Client(Box<MsgClient>),
     Internal(InternalEvent),
 }
@@ -675,6 +676,7 @@ async fn handle_socket(mut socket: WebSocket, settings: Arc<Settings>, paired: O
     let mut event_rx = event_rx;
     while let Some(event) = event_rx.recv().await {
         let (request_id, result) = match event {
+            SessionEvent::Disconnected => break,
             SessionEvent::Client(msg) => {
                 let request_id = msg.request_id();
                 let ctx = Ctx {
@@ -701,6 +703,10 @@ async fn handle_socket(mut socket: WebSocket, settings: Arc<Settings>, paired: O
         }
     }
 
+    // Release wanted tracks before any asynchronous cleanup.
+    drop(state.audio_queue.take());
+    drop(event_rx);
+
     // WebSocket disconnected: stop work whose only consumer was this client. A running repo
     // sync is left to finish so it can't be interrupted halfway through a merge.
     for task in [
@@ -715,9 +721,6 @@ async fn handle_socket(mut socket: WebSocket, settings: Arc<Settings>, paired: O
     {
         task.abort();
     }
-    if let Some(pool) = state.pool.take() {
-        pool.close().await;
-    }
     recv_task.abort();
     moves_task.abort();
     playlist_changes_task.abort();
@@ -729,6 +732,9 @@ async fn handle_socket(mut socket: WebSocket, settings: Arc<Settings>, paired: O
         task.abort();
     }
     send_task.abort();
+    if let Some(pool) = state.pool.take() {
+        pool.close().await;
+    }
     tracing::info!("WS disconnected: {uid}");
 }
 
@@ -760,6 +766,8 @@ async fn recv_loop(
             _ => {}
         }
     }
+    // Other senders outlive the socket. Queue the disconnect behind all its messages.
+    let _ = tx.send(SessionEvent::Disconnected).await;
 }
 
 async fn send_loop(
@@ -3629,7 +3637,16 @@ mod tests {
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let settings = Settings {
+        let settings = backend_settings(home, port);
+        let router = axum::Router::new()
+            .route("/ws", axum::routing::get(ws_handler))
+            .with_state(Arc::new(settings));
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        (repo, port)
+    }
+
+    fn backend_settings(home: &Path, port: u16) -> Settings {
+        Settings {
             home: Some(home.to_path_buf()),
             host: "127.0.0.1".into(),
             port,
@@ -3641,12 +3658,36 @@ mod tests {
             verbosity: 0,
             dev: false,
             tailscale: false,
-        };
-        let router = axum::Router::new()
-            .route("/ws", axum::routing::get(ws_handler))
-            .with_state(Arc::new(settings));
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_the_socket_ends_the_session() {
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let settings = Arc::new(backend_settings(home.path(), port));
+        let ended = Arc::new(tokio::sync::Notify::new());
+        let finished = ended.clone();
+        let router = axum::Router::new().route(
+            "/ws",
+            axum::routing::get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |socket| async move {
+                    handle_socket(socket, settings, None).await;
+                    finished.notify_one();
+                })
+            }),
+        );
         tokio::spawn(async move { axum::serve(listener, router).await });
-        (repo, port)
+
+        let mut client = Client::connect(port).await;
+        client
+            .expect("initial repos", |m| m["type"] == "repos")
+            .await;
+        client.socket.close(None).await.unwrap();
+        tokio::time::timeout(TIMEOUT, ended.notified())
+            .await
+            .expect("session still running after close");
     }
 
     struct Client {

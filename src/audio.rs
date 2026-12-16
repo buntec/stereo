@@ -161,10 +161,11 @@ pub fn queue() -> Option<AudioQueue> {
 impl AudioQueue {
     pub fn replace(&mut self, ids: Vec<String>) -> anyhow::Result<()> {
         anyhow::ensure!(ids.len() <= 3, "Audio queue too long");
-        anyhow::ensure!(ids.iter().all(|id| is_valid_id(id)), "Invalid YouTube id");
         let mut unique = Vec::new();
         for id in ids {
-            if !unique.contains(&id) {
+            if !is_valid_id(&id) {
+                tracing::debug!("Ignoring invalid YouTube id in audio queue");
+            } else if !unique.contains(&id) {
                 unique.push(id);
             }
         }
@@ -467,15 +468,24 @@ impl AudioCache {
         } else {
             Duration::from_secs(5)
         };
-        loop {
+        'watch: loop {
             if let Err(failure) = self.get_or_download(&id).await {
                 if failure.transient {
                     tokio::time::sleep_until(failure.expires.into()).await;
                     continue;
                 }
-                // A permanent failure needs a successful manual or on-demand
-                // download before we watch for disappearance again.
+                // A manual or on-demand attempt may succeed or replace this
+                // permanent failure with one we should retry.
                 while self.cached(&id).await.is_none() {
+                    if self
+                        .failures
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .is_some_and(|f| f.transient)
+                    {
+                        continue 'watch;
+                    }
                     tokio::time::sleep(check_interval).await;
                 }
             }
@@ -1427,8 +1437,13 @@ esac
         let mut second = session(&cache);
         first.replace(vec![a.into(), b.into()]).unwrap();
         second.replace(vec![b.into(), c.into()]).unwrap();
+        first.replace(vec!["../bad".into()]).unwrap();
+        assert!(first.ids.is_empty());
+        first
+            .replace(vec![c.into(), "bad".into(), b.into()])
+            .unwrap();
+        assert_eq!(first.ids, [c, b]);
         first.replace(vec![c.into(), c.into()]).unwrap();
-        assert!(first.replace(vec!["../bad".into()]).is_err());
         assert!(first.replace(vec![a.into(); 4]).is_err());
         assert_eq!(first.ids, [c]);
         let keep = dir.path().join("other.m4a");
@@ -1470,6 +1485,10 @@ esac
             tools.path(),
             &format!(
                 r#"
+if [ ! -f "$(dirname "$0")/retry" ]; then
+    echo "ERROR: Video unavailable" >&2
+    exit 1
+fi
 if [ ! -f "$(dirname "$0")/ready" ]; then
     echo "ERROR: HTTP Error 403: Forbidden" >&2
     exit 1
@@ -1486,6 +1505,11 @@ fi
         let mut queue = session(&cache);
         let id = "dQw4w9WgXcQ";
         queue.replace(vec![id.into()]).unwrap();
+        wait_for_status(&mut updates, AudioDownloadStatus::Failed).await;
+        // A later on-demand request fails transiently after a permanent failure.
+        cache.failures.lock().unwrap().get_mut(id).unwrap().expires = Instant::now();
+        std::fs::write(tools.path().join("retry"), []).unwrap();
+        assert!(cache.get_or_download(id).await.unwrap_err().transient);
         wait_for_status(&mut updates, AudioDownloadStatus::Failed).await;
         let expires = cache.failures.lock().unwrap()[id].expires;
         std::fs::write(tools.path().join("ready"), []).unwrap();

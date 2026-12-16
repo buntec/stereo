@@ -8,11 +8,12 @@
   are retried twice, and failures are remembered for a few minutes (30 s for those).
 
   Each WebSocket session can send `set-audio-queue` with `yt_ids` in playback order.
-  The list replaces that session's queue and can contain up to three valid YouTube ids.
+  A list of up to three entries replaces that session's queue. Invalid ids are skipped.
   Sessions share a watcher and download for each wanted video. After the two short retries
   fail transiently, the watcher retries after each 30-second cooldown while the video is
-  wanted. Permanent failures stop automatic retries. A watcher checks every five seconds
-  for a file removed by another process and downloads it again.
+  wanted. Permanent failures stop automatic retries. If a later manual download or
+  playback request fails transiently, the watcher resumes retries. It also checks every
+  five seconds for a file removed by another process and downloads it again.
 
   Eviction skips every wanted video, even if the cache temporarily exceeds its limit.
   Disconnecting releases the session's queue. Removing the last reference to a video
