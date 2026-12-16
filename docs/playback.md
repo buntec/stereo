@@ -15,9 +15,19 @@
   playback request fails transiently, the watcher resumes retries. It also checks every
   five seconds for a file removed by another process and downloads it again.
 
+  Three downloads can run at once. Each free slot goes to the waiting video with the
+  best position in any session's latest queue. Current tracks come first, then next
+  tracks, then third tracks. Manual downloads and open HTTP requests follow, then
+  work started by HTTP requests that have since closed. Ties go to the oldest waiter.
+  Retry delays hold no slot. Each retry joins the waiting list again.
+
   Eviction skips every wanted video, even if the cache temporarily exceeds its limit.
-  Disconnecting releases the session's queue. Removing the last reference to a video
-  stops its watcher and leaves any download in progress running to completion.
+  Disconnecting releases the session's queue. Removing the last reference stops the
+  watcher and drops waiting work started solely for the queue. A running prefetch can
+  finish unless a wanted video needs its slot. An open GET or HEAD or a manual
+  download protects even a prefetch it joined. A request arriving during cancellation
+  waits for cleanup and tries again. Cancellation clears progress via `AudioEvicted`
+  and leaves no remembered failure.
 
   Download progress (parsed from yt-dlp's `--progress-template` output) is broadcast to every
   WebSocket session as `MsgServer::AudioDownload`, with a snapshot of unfinished downloads on
