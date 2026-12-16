@@ -65,7 +65,6 @@ export const useAudioPlayback = (
   const keyRef = useRef(audioKey);
   /** The track the app asked for. */
   const idRef = useRef<string | undefined>(undefined);
-  const prefetchedRef = useRef(new Set<string>());
   const failuresRef = useRef(0);
   /**
    * Whether the app wants playback to go on: set by `load` and `play`, cleared
@@ -80,11 +79,7 @@ export const useAudioPlayback = (
   });
 
   useEffect(() => {
-    if (keyRef.current !== audioKey) {
-      keyRef.current = audioKey;
-      // The backend restarted with a new key.
-      prefetchedRef.current.clear();
-    }
+    keyRef.current = audioKey;
   }, [audioKey]);
 
   const emit = (status: PlaybackStatus, id = idRef.current) => {
@@ -256,23 +251,6 @@ export const useAudioPlayback = (
         const v = Math.min(1, Math.max(0, volume));
         audio.volume = v * v;
         audio.muted = muted;
-      },
-      prefetch: (ids) => {
-        const key = keyRef.current;
-        if (!key) return;
-        for (const id of ids) {
-          if (prefetchedRef.current.has(id)) continue;
-          prefetchedRef.current.add(id);
-          // HEAD makes the backend download the track without sending it.
-          fetch(audioUrl(id, key), { method: "HEAD" }).then(
-            (res) => {
-              // Retry a later prefetch unless the download itself failed.
-              if (!res.ok && res.status !== 502)
-                prefetchedRef.current.delete(id);
-            },
-            () => prefetchedRef.current.delete(id),
-          );
-        }
       },
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

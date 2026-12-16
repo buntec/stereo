@@ -247,6 +247,7 @@ async fn forward_audio_cache(
 /// the session spawned. Slow work (network, git) runs in spawned tasks so the loop stays
 /// responsive, while any session-state changes it implies still happen in order on the loop.
 enum SessionEvent {
+    Disconnected,
     Client(Box<MsgClient>),
     Internal(InternalEvent),
 }
@@ -277,17 +278,14 @@ enum InternalEvent {
     PlaylistsChanged {
         repo: PathBuf,
     },
-    ImportDownloaded {
-        url: String,
-        db_path: PathBuf,
-        keep_user_data: bool,
-        /// Keeps the downloaded file alive until the import has run.
-        _dir: tempfile::TempDir,
+    ImportFinished {
+        collection: PathBuf,
     },
 }
 
 #[derive(Default)]
 struct SessionState {
+    audio_queue: Option<audio::AudioQueue>,
     pool: Option<sqlx::SqlitePool>,
     collection: Option<Collection>,
     repo: Option<std::path::PathBuf>,
@@ -659,7 +657,10 @@ async fn handle_socket(mut socket: WebSocket, settings: Arc<Settings>, paired: O
         })
         .await;
 
-    let mut state = SessionState::default();
+    let mut state = SessionState {
+        audio_queue: audio::queue(),
+        ..Default::default()
+    };
     let http_client = Arc::new(match scraper::create_client() {
         Ok(c) => c,
         Err(e) => {
@@ -671,6 +672,7 @@ async fn handle_socket(mut socket: WebSocket, settings: Arc<Settings>, paired: O
     let mut event_rx = event_rx;
     while let Some(event) = event_rx.recv().await {
         let (request_id, result) = match event {
+            SessionEvent::Disconnected => break,
             SessionEvent::Client(msg) => {
                 let request_id = msg.request_id();
                 let ctx = Ctx {
@@ -697,6 +699,10 @@ async fn handle_socket(mut socket: WebSocket, settings: Arc<Settings>, paired: O
         }
     }
 
+    // Release wanted tracks before any asynchronous cleanup.
+    drop(state.audio_queue.take());
+    drop(event_rx);
+
     // WebSocket disconnected: stop work whose only consumer was this client. A running repo
     // sync is left to finish so it can't be interrupted halfway through a merge.
     for task in [
@@ -711,9 +717,6 @@ async fn handle_socket(mut socket: WebSocket, settings: Arc<Settings>, paired: O
     {
         task.abort();
     }
-    if let Some(pool) = state.pool.take() {
-        pool.close().await;
-    }
     recv_task.abort();
     moves_task.abort();
     playlist_changes_task.abort();
@@ -725,6 +728,9 @@ async fn handle_socket(mut socket: WebSocket, settings: Arc<Settings>, paired: O
         task.abort();
     }
     send_task.abort();
+    // Drop only our SQLite handle. Closing the pool would also disable
+    // outstanding writes such as URL imports and Spotify backfills.
+    drop(state);
     tracing::info!("WS disconnected: {uid}");
 }
 
@@ -756,6 +762,8 @@ async fn recv_loop(
             _ => {}
         }
     }
+    // Other senders outlive the socket. Queue the disconnect behind all its messages.
+    let _ = tx.send(SessionEvent::Disconnected).await;
 }
 
 async fn send_loop(
@@ -1320,25 +1328,14 @@ async fn handle_internal(
             }
         }
 
-        InternalEvent::ImportDownloaded {
-            url,
-            db_path,
-            keep_user_data,
-            _dir,
-        } => {
-            let _repo_guard = lock_current_repo(state).await;
-            let Some(pool) = state.pool() else {
-                notify(
-                    tx,
-                    &format!("Import of {url} skipped: no collection open"),
-                    "error",
-                )
-                .await;
-                return Ok(());
-            };
-            db::import_from_db(pool, &db_path, keep_user_data).await?;
-            update_collection_info(state, tx).await;
-            schedule_collection_sync(state, tx).await;
+        InternalEvent::ImportFinished { collection } => {
+            if state
+                .collection
+                .as_ref()
+                .is_some_and(|c| c.path == collection)
+            {
+                update_collection_info(state, tx).await;
+            }
         }
     }
     Ok(())
@@ -2434,6 +2431,12 @@ async fn handle_msg(state: &mut SessionState, ctx: &Ctx<'_>, msg: MsgClient) -> 
             }
         }
 
+        MsgClient::SetAudioQueue { yt_ids } => {
+            if let Some(queue) = &mut state.audio_queue {
+                queue.replace(yt_ids)?;
+            }
+        }
+
         MsgClient::DownloadAudio { yt_id } => {
             audio::download_in_background(&yt_id)?;
         }
@@ -3340,23 +3343,37 @@ async fn handle_msg(state: &mut SessionState, ctx: &Ctx<'_>, msg: MsgClient) -> 
                 .await;
             }
             Some(PathKind::Url) => {
-                // Download off the loop; the import itself runs back on it (it needs the pool).
+                // The import can finish after disconnect. Only refreshing
+                // the collection depends on the session still being open.
+                let (Some(pool), Some(collection)) = (state.pool.clone(), state.collection.clone())
+                else {
+                    anyhow::bail!("Import of {path} skipped: no collection open");
+                };
+                let repo = state.repo.clone();
                 let tx = tx.clone();
                 let events = events.clone();
                 tokio::spawn(async move {
-                    match download_collection(&path).await {
-                        Ok((dir, db_path)) => {
-                            let _ = events
-                                .send(SessionEvent::Internal(InternalEvent::ImportDownloaded {
-                                    url: path,
-                                    db_path,
-                                    keep_user_data,
-                                    _dir: dir,
-                                }))
-                                .await;
+                    let import = async {
+                        let (_dir, db_path) = download_collection(&path).await?;
+                        let _guard = match &repo {
+                            Some(repo) => Some(git::lock_repository(repo).await),
+                            None => None,
+                        };
+                        db::import_from_db(&pool, &db_path, keep_user_data).await?;
+                        if let Some(repo) = repo {
+                            schedule_git_sync(&tx, repo, collection.path.clone()).await;
                         }
-                        Err(e) => notify(&tx, &format!("Import failed: {e:#}"), "error").await,
+                        anyhow::Ok(())
+                    };
+                    if let Err(e) = import.await {
+                        tracing::warn!("Import failed: {e:#}");
+                        notify(&tx, &format!("Import failed: {e:#}"), "error").await;
+                        return;
                     }
+                    let event = InternalEvent::ImportFinished {
+                        collection: collection.path,
+                    };
+                    let _ = events.send(SessionEvent::Internal(event)).await;
                 });
             }
             Some(PathKind::File) => {
@@ -3619,7 +3636,16 @@ mod tests {
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let settings = Settings {
+        let settings = backend_settings(home, port);
+        let router = axum::Router::new()
+            .route("/ws", axum::routing::get(ws_handler))
+            .with_state(Arc::new(settings));
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        (repo, port)
+    }
+
+    fn backend_settings(home: &Path, port: u16) -> Settings {
+        Settings {
             home: Some(home.to_path_buf()),
             host: "127.0.0.1".into(),
             port,
@@ -3631,12 +3657,84 @@ mod tests {
             verbosity: 0,
             dev: false,
             tailscale: false,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_the_socket_ends_the_session_but_a_pending_import_finishes() {
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let settings = Arc::new(backend_settings(home.path(), port));
+        let ended = Arc::new(tokio::sync::Notify::new());
+        let finished = ended.clone();
+        let repo = home.path().join("gitrepos/music");
+        git::init_if_needed(&repo).await.unwrap();
+        let target = repo.join("music.db");
+        let pool = db::open_pool(&target).await.unwrap();
+        db::init_db(&pool).await.unwrap();
+        let source = home.path().join("source.db");
+        let src = db::open_pool(&source).await.unwrap();
+        db::init_db(&src).await.unwrap();
+        db::insert_track(
+            &src,
+            &Track {
+                yt_id: "imported".into(),
+                title: "Imported".into(),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        src.close().await;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let ready = release.clone();
         let router = axum::Router::new()
-            .route("/ws", axum::routing::get(ws_handler))
-            .with_state(Arc::new(settings));
+            .route(
+                "/ws",
+                axum::routing::get(move |ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(move |socket| async move {
+                        handle_socket(socket, settings, None).await;
+                        finished.notify_one();
+                    })
+                }),
+            )
+            .route(
+                "/source",
+                axum::routing::get(move || async move {
+                    ready.notified().await;
+                    std::fs::read(source).unwrap()
+                }),
+            );
         tokio::spawn(async move { axum::serve(listener, router).await });
-        (repo, port)
+
+        let mut client = Client::connect(port).await;
+        client.open(&repo, &target).await;
+        client
+            .send(json!({
+                "type": "import-from",
+                "path": format!("http://127.0.0.1:{port}/source"),
+                "keep_user_data": false
+            }))
+            .await;
+        client.socket.close(None).await.unwrap();
+        tokio::time::timeout(TIMEOUT, ended.notified())
+            .await
+            .expect("session still running after close");
+
+        // The server has processed the request, but the file hasn't arrived yet.
+        release.notify_one();
+        tokio::time::timeout(TIMEOUT, async {
+            while !sync_scheduled(&repo) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("import lost on disconnect");
+        assert!(db::get_track(&pool, "imported").await.unwrap().is_some());
+        pool.close().await;
+        cancel_scheduled_sync(&repo);
     }
 
     struct Client {

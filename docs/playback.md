@@ -7,6 +7,18 @@
   requests share one download, failures that may go away (403s from YouTube, network errors)
   are retried twice, and failures are remembered for a few minutes (30 s for those).
 
+  Each WebSocket session can send `set-audio-queue` with `yt_ids` in playback order.
+  A list of up to three entries replaces that session's queue. Invalid ids are skipped.
+  Sessions share a watcher and download for each wanted video. After the two short retries
+  fail transiently, the watcher retries after each 30-second cooldown while the video is
+  wanted. Permanent failures stop automatic retries. If a later manual download or
+  playback request fails transiently, the watcher resumes retries. It also checks every
+  five seconds for a file removed by another process and downloads it again.
+
+  Eviction skips every wanted video, even if the cache temporarily exceeds its limit.
+  Disconnecting releases the session's queue. Removing the last reference to a video
+  stops its watcher and leaves any download in progress running to completion.
+
   Download progress (parsed from yt-dlp's `--progress-template` output) is broadcast to every
   WebSocket session as `MsgServer::AudioDownload`, with a snapshot of unfinished downloads on
   connect; while the playing track downloads, the footer's waveform shows it (filling up, or
@@ -36,7 +48,10 @@
 - **Playback.** `AudioPlayback.ts` implements `PlaybackEngine` (`Playback.ts`) with
   one reused `<audio>` element. Its `ended` handler advances playback, so
   `PlaybackEvents.nextId` must agree with the reducer's `play-next-track` logic.
-  It prefetches with `HEAD` and stops after three consecutive playback failures.
+  Playback stops after three consecutive failures. While playing or buffering, `App.tsx`
+  uses `nextIndex` to send the current and next two tracks whenever their ids or order
+  change. Pausing keeps the last list, which is sent again on reconnect. Merely cueing
+  the first track on page load sends nothing.
   `VolumeControl` squares the stored slider level for a perceptual scale. On iOS
   the browser manages volume, so Stereo offers mute. `useCanSetVolume` reads the
   probe after WebKit has had time to revert it. Register Media Session handlers
