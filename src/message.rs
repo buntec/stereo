@@ -665,6 +665,10 @@ pub enum MsgClient {
     RunHealthCheck {
         id: i64,
     },
+    /// Replaces this session's current and upcoming tracks, in playback order.
+    SetAudioQueue {
+        yt_ids: Vec<String>,
+    },
     /// Downloads a track's audio in the background, even if its download failed recently.
     DownloadAudio {
         yt_id: String,

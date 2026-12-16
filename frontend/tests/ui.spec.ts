@@ -2371,11 +2371,12 @@ test("connecting YouTube asks which login to use when several are logged in", as
 test("loading the page selects the first track without playing it", async ({
   page,
 }) => {
-  const { audioRequests } = await openApp(page, { audio: "ok" });
+  const { audioRequests, messages } = await openApp(page, { audio: "ok" });
   await expect(page.locator('.ag-row[row-index="0"]')).toBeVisible();
   // Give a wrongly started track time to be requested.
   await page.waitForTimeout(500);
   expect(audioRequests).toEqual([]);
+  expect(audioQueues(messages)).toEqual([]);
   await expect(page.locator(".play-pause-button")).toHaveAccessibleName("Play");
   await page.keyboard.press("p");
   await expect
@@ -2386,10 +2387,46 @@ test("loading the page selects the first track without playing it", async ({
   );
 });
 
+function audioQueues(messages: Record<string, unknown>[]) {
+  return messages
+    .filter((m) => m.type === "set-audio-queue")
+    .map((m) => m.yt_ids);
+}
+
+test("skipping while buffering replaces the audio queue and reconnect restores it", async ({
+  page,
+}) => {
+  const { messages, disconnect } = await openApp(page, { trackCount: 6 });
+  await startPlayback(page);
+  const latest = () => audioQueues(messages).at(-1);
+  await expect.poll(latest).toEqual(["audit0", "audit1", "audit2"]);
+  for (let i = 0; i < 5; i++) await page.keyboard.press("ArrowDown");
+  const final = ["audit5", "audit0", "audit1"];
+  await expect.poll(latest).toEqual(final);
+  const count = audioQueues(messages).length;
+  await disconnect();
+  await expect.poll(() => audioQueues(messages).slice(count)).toEqual([final]);
+});
+
+test("shuffle updates upcoming audio in playback order", async ({ page }) => {
+  const { messages } = await openApp(page, { trackCount: 4 });
+  await startPlayback(page);
+  const latest = () => audioQueues(messages).at(-1);
+  await expect.poll(latest).toEqual(["audit0", "audit1", "audit2"]);
+  // Fisher-Yates with j = floor(i/2) gives [2, 0, 3, 1].
+  await page.evaluate(() => {
+    Math.random = () => 0.4;
+  });
+  await page.getByRole("button", { name: "Toggle shuffle play" }).click();
+  await expect.poll(latest).toEqual(["audit0", "audit3", "audit1"]);
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(latest).toEqual(["audit3", "audit1", "audit2"]);
+});
+
 test("plays downloaded audio, prefetching and advancing on its own", async ({
   page,
 }) => {
-  const { audioRequests } = await openApp(page, { audio: "ok" });
+  const { audioRequests, messages } = await openApp(page, { audio: "ok" });
   await startPlayback(page);
   await expect
     .poll(() => audioRequests)
@@ -2398,13 +2435,11 @@ test("plays downloaded audio, prefetching and advancing on its own", async ({
     "Pause",
   );
   await expect
-    .poll(() => audioRequests)
-    .toEqual(
-      expect.arrayContaining([
-        "HEAD /audio/audit1?key=test-key",
-        "HEAD /audio/audit2?key=test-key",
-      ]),
-    );
+    .poll(() => audioQueues(messages))
+    .toContainEqual(["audit0", "audit1", "audit2"]);
+  expect(audioRequests.some((request) => request.startsWith("HEAD "))).toBe(
+    false,
+  );
   // The 1s track ends and the engine starts the next one itself.
   await expect
     .poll(() => audioRequests)
@@ -2964,7 +2999,6 @@ test("a search result resumed from the collection plays on in the collection", a
   await page.getByRole("button", { name: "Exit search", exact: true }).click();
   // The collection's queue arrives only after the track has ended.
   holdQueue(true);
-  // Played next, rather than prefetched (with HEAD) while Result A played.
   const before = audioRequests.length;
   const played = (id: string) =>
     audioRequests.slice(before).some((r) => r.startsWith(`GET /audio/${id}?`));
@@ -3741,7 +3775,7 @@ test("changing a search result's video leaves results sharing its old video alon
 test("a queue of search results plays a result's changed video", async ({
   page,
 }) => {
-  const { audioRequests } = await openApp(page, {
+  const { audioRequests, messages } = await openApp(page, {
     audio: "hold",
     searchResults,
   });
@@ -3752,7 +3786,14 @@ test("a queue of search results plays a result's changed video", async ({
   await expect
     .poll(() => audioRequests)
     .toContain("GET /audio/aVideo00001?key=test-key");
+  const latest = () => audioQueues(messages).at(-1);
+  await expect
+    .poll(latest)
+    .toEqual(["aVideo00001", "bVideo00002", "cVideo00003"]);
   await changeResultVideo(page, "Result B", "newVideo001");
+  await expect
+    .poll(latest)
+    .toEqual(["aVideo00001", "newVideo001", "cVideo00003"]);
   await page
     .getByRole("button", { name: "Skip to next track", exact: true })
     .click();

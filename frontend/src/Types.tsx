@@ -261,6 +261,7 @@ export type ClientMsg =
       data: unknown;
       keep_user_data: boolean;
     }
+  | { type: "set-audio-queue"; yt_ids: string[] }
   | { type: "download-audio"; yt_id: string }
   | { type: "create-pairing-code" }
   | { type: "get-waveform"; yt_id: string }

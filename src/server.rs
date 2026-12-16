@@ -288,6 +288,7 @@ enum InternalEvent {
 
 #[derive(Default)]
 struct SessionState {
+    audio_queue: Option<audio::AudioQueue>,
     pool: Option<sqlx::SqlitePool>,
     collection: Option<Collection>,
     repo: Option<std::path::PathBuf>,
@@ -659,7 +660,10 @@ async fn handle_socket(mut socket: WebSocket, settings: Arc<Settings>, paired: O
         })
         .await;
 
-    let mut state = SessionState::default();
+    let mut state = SessionState {
+        audio_queue: audio::queue(),
+        ..Default::default()
+    };
     let http_client = Arc::new(match scraper::create_client() {
         Ok(c) => c,
         Err(e) => {
@@ -2431,6 +2435,12 @@ async fn handle_msg(state: &mut SessionState, ctx: &Ctx<'_>, msg: MsgClient) -> 
                 db::update_track_metadata(pool, &old.yt_id, &new).await?;
                 update_collection_info(state, tx).await;
                 schedule_collection_sync(state, tx).await;
+            }
+        }
+
+        MsgClient::SetAudioQueue { yt_ids } => {
+            if let Some(queue) = &mut state.audio_queue {
+                queue.replace(yt_ids)?;
             }
         }
 

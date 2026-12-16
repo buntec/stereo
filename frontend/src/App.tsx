@@ -1769,27 +1769,51 @@ function App() {
     }
   }, [state.current_id, state.current_autoplay, playback]);
 
-  // Have the next tracks ready by the time they're played.
+  // Have the next tracks ready by the time they're played. Keep the last
+  // queue while paused, including when a new connection needs it again.
+  const audioQueue = useRef<string[]>([]);
+  const queueSent = useRef(false);
   useEffect(() => {
-    if (!playback || state.player_state !== "playing") return;
-    const upcoming: string[] = [];
-    const current: QueuePosition = {
-      playlist: state.playlist,
-      current_id: state.current_id,
-      current_index: state.current_index,
-    };
-    let queue = current;
-    for (let n = 0; n < 2; n++) {
-      const i = nextIndex(queue);
-      if (i === undefined || i === queueIndex(current)) break;
-      const id = queue.playlist[i];
-      if (id !== state.current_id && !upcoming.includes(id)) upcoming.push(id);
-      queue = { ...queue, current_id: id, current_index: i };
+    if (!playback) return;
+    if (
+      state.current_id &&
+      (state.player_state === "playing" || state.player_loading)
+    ) {
+      const ids = [state.current_id];
+      const current: QueuePosition = {
+        playlist: state.playlist,
+        current_id: state.current_id,
+        current_index: state.current_index,
+      };
+      let queue = current;
+      for (let n = 0; n < 2; n++) {
+        const i = nextIndex(queue);
+        if (i === undefined || i === queueIndex(current)) break;
+        const id = queue.playlist[i];
+        if (!ids.includes(id)) ids.push(id);
+        queue = { ...queue, current_id: id, current_index: i };
+      }
+      if (ids.join() !== audioQueue.current.join()) {
+        audioQueue.current = ids;
+        queueSent.current = false;
+      }
     }
-    playback.prefetch(upcoming);
+    if (!backendReady) {
+      queueSent.current = false;
+      return;
+    }
+    if (!queueSent.current && audioQueue.current.length) {
+      queueSent.current = sendMsg({
+        type: "set-audio-queue",
+        yt_ids: audioQueue.current,
+      });
+    }
   }, [
+    backendReady,
+    sendMsg,
     playback,
     state.player_state,
+    state.player_loading,
     state.current_id,
     state.current_index,
     state.playlist,
