@@ -104,11 +104,6 @@
   backdrop-filter: blur(var(--spacing-2));
 }
 
-/* The count ends the toolbar, at the right even on a wrapped line. */
-.collection-toolbar .track-count {
-  margin-inline-start: auto;
-}
-
 /* The search grows up to a comfortable query width; the auto margins then take
    the leftover space, centering it between the collection and nav-bar controls. */
 .header-search {

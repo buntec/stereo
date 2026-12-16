@@ -3618,11 +3618,7 @@ function App() {
                           icon={<Cross2Icon />}
                           onClick={handleExitSearch}
                         />
-                        <Text
-                          type="label"
-                          hasTabularNumbers
-                          className="track-count"
-                        >
+                        <Text type="label" hasTabularNumbers>
                           {state.search_results?.length ?? 0} results ·{" "}
                           {state.search_results_selection?.length ?? 0} selected
                         </Text>
@@ -3741,11 +3737,7 @@ function App() {
                             onReset={resetColumnState}
                           />
                         )}
-                        <Text
-                          type="label"
-                          hasTabularNumbers
-                          className="track-count"
-                        >
+                        <Text type="label" hasTabularNumbers>
                           {visibleTrackCount}
                           {filteredRowCount !== undefined &&
                           state.collection &&
