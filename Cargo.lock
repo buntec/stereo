@@ -3754,6 +3754,7 @@ dependencies = [
  "url",
  "uuid",
  "whoami 2.1.3",
+ "windows-sys 0.61.2",
  "wreq",
  "wreq-util",
 ]

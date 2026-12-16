@@ -8,6 +8,8 @@ pub mod data_dir;
 pub mod db;
 pub mod git;
 pub mod health;
+#[cfg(windows)]
+mod job_object;
 pub mod message;
 pub mod models;
 pub mod playlist_sync;
