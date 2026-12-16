@@ -15,7 +15,7 @@
 }:
 
 let
-  version = "0.1.88";
+  version = "0.1.89";
 
   platforms = {
     "aarch64-darwin" = "macos-aarch64";
@@ -25,10 +25,10 @@ let
   };
 
   hashes = {
-    "aarch64-darwin" = "sha256-4BFa43nG6zsUHWzunBrE1eza4g0coQzGdm0sZ13vuX4=";
-    "x86_64-darwin" = "sha256-SYJeUxv19gNUGy3Hs2PsO56sa1X6DDLG0pnOORdjaUM=";
-    "aarch64-linux" = "sha256-rry9HpXVedE6oSfEovwLxjWLlf5Lr2R8uHwTaKB1r74=";
-    "x86_64-linux" = "sha256-OO5gyVnQYeFsJvMs1Hj/3oDCJFd3ENa0223lE69yqMQ=";
+    "aarch64-darwin" = "sha256-TPZj9c6WWSPzgxakSyUTBOZFXk7Xdx29iyBivs+Aebg=";
+    "x86_64-darwin" = "sha256-6Lh/i3CRjcTDHkHvAhg0S86rTvZ11niWeLKjiXsx86g=";
+    "aarch64-linux" = "sha256-pcm4i9dKxdZJ0ornsitsOI3FcZVfkKG1SAmC5S/AR2k=";
+    "x86_64-linux" = "sha256-sLpaOpQorXuPAt+Yj/DB6nKcrPFM57OwxUVpmgTdCFQ=";
   };
 
   system = stdenv.hostPlatform.system;
