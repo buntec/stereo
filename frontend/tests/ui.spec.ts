@@ -2408,6 +2408,26 @@ test("skipping while buffering replaces the audio queue and reconnect restores i
   await expect.poll(() => audioQueues(messages).slice(count)).toEqual([final]);
 });
 
+test("a paused queue survives a reconnect without sending on pause", async ({
+  page,
+}) => {
+  const { messages, disconnect } = await openApp(page, {
+    audio: "ok",
+    audioSeconds: 60,
+  });
+  await startPlayback(page);
+  const button = page.locator(".play-pause-button");
+  await expect(button).toHaveAccessibleName("Pause");
+  const ids = ["audit0", "audit1", "audit2"];
+  await expect.poll(() => audioQueues(messages)).toEqual([ids]);
+  await button.click();
+  await expect(button).toHaveAccessibleName("Play");
+  expect(audioQueues(messages)).toEqual([ids]);
+  await disconnect();
+  await expect.poll(() => audioQueues(messages)).toEqual([ids, ids]);
+  await expect(button).toHaveAccessibleName("Play");
+});
+
 test("shuffle updates upcoming audio in playback order", async ({ page }) => {
   const { messages } = await openApp(page, { trackCount: 4 });
   await startPlayback(page);
@@ -2444,6 +2464,9 @@ test("plays downloaded audio, prefetching and advancing on its own", async ({
   await expect
     .poll(() => audioRequests)
     .toContain("GET /audio/audit1?key=test-key");
+  await expect
+    .poll(() => audioQueues(messages))
+    .toContainEqual(["audit1", "audit2", "audit3"]);
 });
 
 test("skips tracks whose audio can't be downloaded, and stops after three in a row", async ({

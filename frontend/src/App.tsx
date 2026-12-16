@@ -1793,7 +1793,7 @@ function App() {
         if (!ids.includes(id)) ids.push(id);
         queue = { ...queue, current_id: id, current_index: i };
       }
-      if (ids.join() !== audioQueue.current.join()) {
+      if (!sameItems(ids, audioQueue.current)) {
         audioQueue.current = ids;
         queueSent.current = false;
       }
