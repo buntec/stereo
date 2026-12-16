@@ -486,41 +486,52 @@ fn download_error(stderr: &str) -> anyhow::Error {
         .rfind(|l| l.starts_with("ERROR:"))
         .or_else(|| lines.next_back())
         .unwrap_or("no error output");
-    // With --quiet the player API refusal is still printed, but only as a warning.
+    // With --quiet player API failures can still appear only as warnings.
+    let no_player = message.contains("Failed to extract any player response");
     if message.contains("unable to download video data: HTTP Error 403")
-        || ((message.contains("Requested format is not available")
-            || message.contains("Failed to extract any player response"))
+        || ((message.contains("Requested format is not available") || no_player)
             && stderr.contains("Unable to download API page: HTTP Error 403"))
     {
         return YouTubeRefused.into();
+    }
+    if no_player {
+        if let Some(reason) = stderr.lines().rev().find_map(|line| {
+            let (_, reason) = line.split_once("Unable to download API page: ")?;
+            is_connection_message(reason).then_some(reason)
+        }) {
+            return anyhow::anyhow!("yt-dlp failed: {reason}");
+        }
     }
     anyhow::anyhow!("yt-dlp failed: {message}")
 }
 
 fn connection_failed(error: &anyhow::Error) -> bool {
     let message = error.to_string();
-    message.starts_with("yt-dlp failed:")
-        && [
-            "Failed to resolve",
-            "Temporary failure in name resolution",
-            "Name or service not known",
-            "nodename nor servname provided",
-            "No address associated with hostname",
-            "Failed to establish a new connection",
-            "Network is unreachable",
-            "No route to host",
-            "Cannot assign requested address",
-            "Can't assign requested address",
-            "Connection refused",
-            "Connection timed out",
-            "(connect timeout=",
-            "No remote IPv4 addresses available",
-            "IPv4 download timed out",
-            "Unable to connect",
-            "Failed to connect",
-        ]
-        .iter()
-        .any(|t| message.contains(t))
+    message.starts_with("yt-dlp failed:") && is_connection_message(&message)
+}
+
+fn is_connection_message(message: &str) -> bool {
+    [
+        "Failed to resolve",
+        "Temporary failure in name resolution",
+        "Name or service not known",
+        "nodename nor servname provided",
+        "No address associated with hostname",
+        "Failed to establish a new connection",
+        "Network is unreachable",
+        "No route to host",
+        "Cannot assign requested address",
+        "Can't assign requested address",
+        "Connection refused",
+        "Connection timed out",
+        "(connect timeout=",
+        "No remote IPv4 addresses available",
+        "IPv4 download timed out",
+        "Unable to connect",
+        "Failed to connect",
+    ]
+    .iter()
+    .any(|t| message.contains(t))
 }
 
 /// Retry short-lived failures within the original deadline.
@@ -1661,6 +1672,10 @@ case "$mode:${url##*=}" in
   ipv4:offline*)
     echo "ERROR: [youtube] Unable to download webpage: [Errno 51] Network is unreachable" >&2
     exit 1;;
+  ipv4:warning*)
+    echo "WARNING: [youtube] Unable to download API page: Failed to establish a new connection: [Errno 51] Network is unreachable" >&2
+    echo "ERROR: [youtube] Failed to extract any player response; please report this issue" >&2
+    exit 1;;
   ipv4:timeout*)
     echo "ERROR: [youtube] Unable to download API page: (<HTTPSConnection(...)>, 'Connection to www.youtube.com timed out. (connect timeout=20.0)')" >&2
     exit 1;;
@@ -1704,7 +1719,13 @@ printf audio > "${out%/*}/audio.m4a"
         let dir = tempfile::tempdir().unwrap();
         let cache = ipv4_test_cache(dir.path()).await;
         let modes = dir.path().join("modes");
-        for id in ["timeout0001", "missing0001", "hang0000001", "slow0000001"] {
+        for id in [
+            "warning0001",
+            "timeout0001",
+            "missing0001",
+            "hang0000001",
+            "slow0000001",
+        ] {
             std::fs::write(&modes, []).unwrap();
             *cache.prefer_ipv4_until.lock().unwrap() = Some(Instant::now() + IPV4_TTL);
             tokio::time::timeout(Duration::from_secs(10), cache.get(id))
@@ -1882,6 +1903,9 @@ exit 1"#,
             assert!(!is_transient(&failed(message)), "{message}");
         }
         assert!(!is_transient(&anyhow::anyhow!("yt-dlp timed out")));
+        assert!(!is_transient(&download_error(
+            "WARNING: Unable to download API page: Network is unreachable\nERROR: Requested format is not available"
+        )));
     }
 
     #[cfg(unix)]

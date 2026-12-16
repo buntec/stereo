@@ -11,8 +11,10 @@
   `--force-ipv4` without the usual delay. The same applies when yt-dlp warns that
   the player API returned 403 and ends with “Requested format is not available”
   or “Failed to extract any player response”. Either error alone is permanent.
-  Switching to IPv4 still counts toward
-  the limit of three attempts in five minutes and goes through the scheduler.
+  If no player response was available because the API connection failed, the
+  backend handles the connection error reported in the warning.
+  Switching to IPv4 goes through the scheduler and counts toward the limit of
+  three attempts in five minutes.
   A further retry on IPv4 uses the usual backoff.
 
   When switching works, the backend starts downloads on IPv4 for one hour.
