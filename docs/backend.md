@@ -18,6 +18,12 @@ The CLI provides `version` and macOS launchd commands `install`, `uninstall` and
   with a `MsgClient::request_id`, an `ErrorReply`. `send_loop` drains up to 100
   available messages into a JSON array per frame.
 
+  The receive loop queues `Disconnected` after the last client message. Cleanup releases
+  the audio queue and drops the session's SQLite handle. Background writes keep their
+  own handles. A URL import uses the collection selected when the request arrived and
+  schedules its sync even if the socket closes before the download finishes. Only the
+  collection refresh needs a live session.
+
 ## Collections and file transfers
 
 - **`db.rs`** handles SQLite access via `sqlx`. Collections are single-table
