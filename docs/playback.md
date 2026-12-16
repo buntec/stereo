@@ -34,12 +34,12 @@
   On Unix each transfer runs in a separate process group so cancellation and timeouts
   can stop a wrapper and its workers together. The backend stops downloads on shutdown,
   including SIGTERM, terminal hangup and the desktop launcher's stdin closing.
-  On Windows each transfer runs in a job object (`job_object.rs`). Stopping it ends every
-  process in the job, including children whose parent has already exited, and if the backend is
-  killed its downloads end too. `TMP` and `TEMP` point yt-dlp at the download directory. The
-  standalone yt-dlp extracts itself there (30 MB) and can't clean up when killed. Deleting the
-  directory is retried because Windows can keep a killed process's files open for a moment. If
-  the backend is killed, the next start deletes it.
+  On Windows each transfer runs in a job object (`job_object.rs`). However the transfer ends,
+  the backend then ends every process left in the job, including children whose parent has
+  already exited. If the backend is killed its downloads end too. `TMP` and `TEMP` point yt-dlp
+  at the download directory. The standalone yt-dlp extracts itself there (30 MB) and can't clean
+  up when killed. Deleting the directory is retried because Windows can keep a killed process's
+  files open for a moment. If the backend is killed, the next start deletes it.
 
   Download progress (parsed from yt-dlp's `--progress-template` output) is broadcast to every
   WebSocket session as `MsgServer::AudioDownload`, with a snapshot of unfinished downloads on

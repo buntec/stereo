@@ -927,72 +927,81 @@ impl AudioCache {
         let group = child.id().context("no yt-dlp process id")?;
         #[cfg(windows)]
         let group = JobObject::start(&child).context("can't run yt-dlp in a job")?;
-        let stdout = child.stdout.take().context("no yt-dlp stdout")?;
-        let mut stderr_pipe = child.stderr.take().context("no yt-dlp stderr")?;
+        let result: anyhow::Result<PathBuf> = async {
+            let stdout = child.stdout.take().context("no yt-dlp stdout")?;
+            let mut stderr_pipe = child.stderr.take().context("no yt-dlp stderr")?;
 
-        let progress = async {
-            let mut lines = BufReader::new(stdout).lines();
-            let mut last_report: Option<Instant> = None;
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Some(fraction) = parse_progress(&line) else {
-                    continue;
-                };
-                if last_report.is_none_or(|at| at.elapsed() >= PROGRESS_INTERVAL) {
-                    last_report = Some(Instant::now());
-                    self.report(id, AudioDownloadStatus::Downloading, fraction, None);
+            let progress = async {
+                let mut lines = BufReader::new(stdout).lines();
+                let mut last_report: Option<Instant> = None;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Some(fraction) = parse_progress(&line) else {
+                        continue;
+                    };
+                    if last_report.is_none_or(|at| at.elapsed() >= PROGRESS_INTERVAL) {
+                        last_report = Some(Instant::now());
+                        self.report(id, AudioDownloadStatus::Downloading, fraction, None);
+                    }
+                }
+            };
+            let stderr = async {
+                let mut buf = Vec::new();
+                let _ = stderr_pipe.read_to_end(&mut buf).await;
+                buf
+            };
+            let (_, stderr, status) = tokio::select! {
+                result = async { tokio::join!(progress, stderr, child.wait()) } => result,
+                _ = cancel.cancelled() => {
+                    #[cfg(unix)]
+                    stop_transfer(&mut child, &group).await;
+                    anyhow::bail!("cancelled");
+                }
+                _ = deadline => {
+                    #[cfg(unix)]
+                    stop_transfer(&mut child, &group).await;
+                    anyhow::bail!("yt-dlp timed out");
+                }
+            };
+            let status = status.context("can't run yt-dlp")?;
+
+            if !status.success() {
+                let stderr = String::from_utf8_lossy(&stderr);
+                let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+                let message = lines
+                    .clone()
+                    .rfind(|l| l.starts_with("ERROR:"))
+                    .or_else(|| lines.next_back())
+                    .unwrap_or("no error output");
+                anyhow::bail!("yt-dlp failed: {message}");
+            }
+
+            {
+                let mut scheduler = self.scheduler.lock().unwrap();
+                anyhow::ensure!(!cancel.is_cancelled(), "cancelled");
+                scheduler.jobs.get_mut(id).unwrap().phase = Phase::Finishing;
+            }
+            let mut file = None;
+            let mut entries = tokio::fs::read_dir(tmp.path()).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                let path = entry.path();
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if AUDIO_TYPES.iter().any(|(e, _)| *e == ext) {
+                    file = Some((path.clone(), ext.to_string()));
                 }
             }
-        };
-        let stderr = async {
-            let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf).await;
-            buf
-        };
-        let (_, stderr, status) = tokio::select! {
-            result = async { tokio::join!(progress, stderr, child.wait()) } => result,
-            _ = cancel.cancelled() => {
-                stop_transfer(&mut child, &group).await;
-                #[cfg(windows)]
-                remove_download_dir(tmp.path()).await;
-                anyhow::bail!("cancelled");
-            }
-            _ = deadline => {
-                stop_transfer(&mut child, &group).await;
-                #[cfg(windows)]
-                remove_download_dir(tmp.path()).await;
-                anyhow::bail!("yt-dlp timed out");
-            }
-        };
-        let status = status.context("can't run yt-dlp")?;
-
-        if !status.success() {
-            let stderr = String::from_utf8_lossy(&stderr);
-            let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
-            let message = lines
-                .clone()
-                .rfind(|l| l.starts_with("ERROR:"))
-                .or_else(|| lines.next_back())
-                .unwrap_or("no error output");
-            anyhow::bail!("yt-dlp failed: {message}");
+            let (file, ext) = file.context("yt-dlp produced no audio file")?;
+            let dest = self.dir.join(format!("{id}.{ext}"));
+            tokio::fs::rename(&file, &dest).await?;
+            Ok(dest)
         }
-
+        .await;
+        // However it ended, a helper may still run and keep files in the directory open.
+        #[cfg(windows)]
         {
-            let mut scheduler = self.scheduler.lock().unwrap();
-            anyhow::ensure!(!cancel.is_cancelled(), "cancelled");
-            scheduler.jobs.get_mut(id).unwrap().phase = Phase::Finishing;
+            stop_transfer(&mut child, &group).await;
+            remove_download_dir(tmp.path()).await;
         }
-        let mut file = None;
-        let mut entries = tokio::fs::read_dir(tmp.path()).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if AUDIO_TYPES.iter().any(|(e, _)| *e == ext) {
-                file = Some((path.clone(), ext.to_string()));
-            }
-        }
-        let (file, ext) = file.context("yt-dlp produced no audio file")?;
-        let dest = self.dir.join(format!("{id}.{ext}"));
-        tokio::fs::rename(&file, &dest).await?;
+        let dest = result?;
         tracing::info!("Downloaded audio of {id} in {:.1?}", started.elapsed());
 
         if let Err(e) = self.evict(&dest).await {
@@ -1185,7 +1194,7 @@ async fn stop_transfer(child: &mut tokio::process::Child, job: &JobObject) {
     let _ = child.kill().await;
 }
 
-/// Deletes the temporary directory of a stopped download. Windows closes the files of a killed
+/// Deletes the temporary directory of a download. Windows closes the files of a killed
 /// process a little after it leaves the job, and can't delete them before.
 #[cfg(windows)]
 async fn remove_download_dir(dir: &Path) {
@@ -1861,9 +1870,13 @@ $id = "$PSScriptRoot\$(($args[-1] -split '=')[-1])"
 # Where the standalone yt-dlp would extract itself.
 if ($env:TMP -ne $out -or $env:TEMP -ne $out) { exit 1 }
 if (Test-Path "$id.wrapper") {
-  Start-Process powershell -NoNewWindow -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\helper.ps1`" `"$id`" `"$out\audio.m4a.part`""
+  # With a window of its own (hidden), the helper doesn't inherit our output pipes.
+  $window = if (Test-Path "$id.detach") { @{ WindowStyle = 'Hidden' } } else { @{ NoNewWindow = $true } }
+  Start-Process powershell @window -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\helper.ps1`" `"$id`" `"$out\audio.m4a.part`""
   while (-not (Test-Path "$id.ready")) { Start-Sleep -Milliseconds 10 }
   [IO.File]::AppendAllText("$id.started", "$PID`n")
+  if (Test-Path "$id.go") { [IO.File]::WriteAllText("$out\audio.m4a", 'audio'); exit 0 }
+  if (Test-Path "$id.detach") { exit 1 }
   if (Test-Path "$id.orphan") { exit 0 }
   Start-Sleep 60
   exit 1
@@ -1906,6 +1919,12 @@ $file.Close()
                 .args(["/NH", "/FO", "CSV", "/FI", &filter])
                 .output()
                 .unwrap();
+            // Also succeeds if there is no such process.
+            assert!(
+                output.status.success(),
+                "tasklist failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
         }
 
@@ -1931,11 +1950,14 @@ $file.Close()
                 .unwrap();
             }
 
+            /// Waits for the whole line with the process id, not just for the file, since the
+            /// process may be stopped right after this.
             async fn started(&self, tracks: &[usize]) {
                 self.until(|| {
-                    tracks
-                        .iter()
-                        .all(|&n| self.dir.path().join(format!("{}.started", id(n))).exists())
+                    tracks.iter().all(|&n| {
+                        std::fs::read_to_string(self.dir.path().join(format!("{}.started", id(n))))
+                            .is_ok_and(|pid| pid.ends_with('\n'))
+                    })
                 })
                 .await;
             }
@@ -2150,6 +2172,27 @@ exit 1
             assert_eq!(error.to_string(), "yt-dlp timed out");
             slow.assert_stopped(3);
             slow.finish(&[]).await;
+        }
+
+        /// The pipes close when the wrapper exits, so the download ends without being stopped.
+        #[cfg(windows)]
+        #[tokio::test]
+        async fn cleans_up_after_a_wrapper_that_leaves_a_detached_child() {
+            let slow = SlowDownloads::new().await;
+            for (n, succeeds) in [(3, false), (4, true)] {
+                slow.use_wrapper(n);
+                std::fs::write(slow.dir.path().join(format!("{}.detach", id(n))), "").unwrap();
+                if succeeds {
+                    slow.release(n);
+                }
+                let result = tokio::time::timeout(Duration::from_secs(30), slow.cache.get(&id(n)))
+                    .await
+                    .expect("waited for the detached child");
+                assert_eq!(result.is_ok(), succeeds, "{result:?}");
+                slow.assert_stopped(n);
+                slow.cache.failures.lock().unwrap().clear();
+                slow.finish(&[]).await;
+            }
         }
 
         #[tokio::test]
