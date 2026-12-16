@@ -7,6 +7,19 @@
   requests share one download, failures that may go away (403s from YouTube, network errors)
   are retried twice, and failures are remembered for a few minutes (30 s for those).
 
+  If YouTube refuses the audio data with HTTP 403, the next attempt uses
+  `--force-ipv4` without the usual delay. The same applies when yt-dlp warns that
+  the player API returned 403 and ends with “Requested format is not available”.
+  That format error alone is permanent. Switching to IPv4 still counts toward
+  the limit of three attempts in five minutes and goes through the scheduler.
+  A further retry on IPv4 uses the usual backoff.
+
+  When switching works, the backend starts downloads on IPv4 for one hour.
+  Successes using that preference don't extend it. If IPv4 can't connect, the
+  backend clears the preference and lets yt-dlp choose the address family again.
+  Failed attempts log the original stderr. If YouTube keeps refusing the download,
+  the player reports the 403 and the queue watcher retries after the cooldown.
+
   Each WebSocket session can send `set-audio-queue` with `yt_ids` in playback order.
   A list of up to three entries replaces that session's queue. Invalid ids are skipped.
   Sessions share a watcher and download for each wanted video. After the two short retries
