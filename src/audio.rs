@@ -62,6 +62,13 @@ const AUDIO_TYPES: &[(&str, &str)] = &[
 /// Prefer AAC in MP4: it plays in every browser, including Safari. Neither needs ffmpeg.
 const FORMAT: &str = "bestaudio[ext=m4a]/bestaudio";
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
+const IPV4_TTL: Duration = Duration::from_secs(3600);
+/// Bound the whole IPv4 startup, since yt-dlp can time out once per address.
+const IPV4_START_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(45)
+};
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// A failed download is not retried for this long, so prefetch + play don't run it twice.
 const FAILURE_TTL: Duration = Duration::from_secs(300);
@@ -345,6 +352,7 @@ impl Drop for Demand {
 
 pub struct AudioCache {
     scheduler: Mutex<Scheduler>,
+    prefer_ipv4_until: Mutex<Option<Instant>>,
     dir: PathBuf,
     limit_bytes: u64,
     yt_dlp: String,
@@ -460,17 +468,81 @@ async fn yt_dlp_version(yt_dlp: &str) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Whether a failed download may well succeed when run again: YouTube now and then refuses a
-/// stream URL with 403 Forbidden, which the next run's URL gets past, and the network may be
-/// briefly unavailable. Not a timeout, which already took minutes.
+#[derive(Debug)]
+struct YouTubeRefused;
+
+impl std::fmt::Display for YouTubeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("YouTube refused the download (403). Try again later, or update yt-dlp.")
+    }
+}
+
+impl std::error::Error for YouTubeRefused {}
+
+fn download_error(stderr: &str) -> anyhow::Error {
+    let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let message = lines
+        .clone()
+        .rfind(|l| l.starts_with("ERROR:"))
+        .or_else(|| lines.next_back())
+        .unwrap_or("no error output");
+    // With --quiet player API failures can still appear only as warnings.
+    let no_player = message.contains("Failed to extract any player response");
+    if message.contains("unable to download video data: HTTP Error 403")
+        || ((message.contains("Requested format is not available") || no_player)
+            && stderr.contains("Unable to download API page: HTTP Error 403"))
+    {
+        return YouTubeRefused.into();
+    }
+    if no_player {
+        if let Some(reason) = stderr.lines().rev().find_map(|line| {
+            let (_, reason) = line.split_once("Unable to download API page: ")?;
+            is_connection_message(reason).then_some(reason)
+        }) {
+            return anyhow::anyhow!("yt-dlp failed: {reason}");
+        }
+    }
+    anyhow::anyhow!("yt-dlp failed: {message}")
+}
+
+fn connection_failed(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message.starts_with("yt-dlp failed:") && is_connection_message(&message)
+}
+
+fn is_connection_message(message: &str) -> bool {
+    [
+        "Failed to resolve",
+        "Temporary failure in name resolution",
+        "Name or service not known",
+        "nodename nor servname provided",
+        "No address associated with hostname",
+        "Failed to establish a new connection",
+        "Network is unreachable",
+        "No route to host",
+        "Cannot assign requested address",
+        "Can't assign requested address",
+        "Connection refused",
+        "Connection timed out",
+        "(connect timeout=",
+        "No remote IPv4 addresses available",
+        "IPv4 download timed out",
+        "Unable to connect",
+        "Failed to connect",
+    ]
+    .iter()
+    .any(|t| message.contains(t))
+}
+
+/// Retry short-lived failures within the original deadline.
 fn is_transient(error: &anyhow::Error) -> bool {
+    if error.is::<YouTubeRefused>() || connection_failed(error) {
+        return true;
+    }
     const TRANSIENT: &[&str] = &[
         "HTTP Error 403",
         "HTTP Error 5",
-        "Failed to resolve",
-        "Temporary failure in name resolution",
         "Connection reset",
-        "Connection refused",
         "Read timed out",
         "IncompleteRead",
         // A truncated transfer, e.g. "6 bytes read, 4090 more expected".
@@ -522,6 +594,7 @@ impl AudioCache {
             key: uuid::Uuid::new_v4().simple().to_string(),
             waveforms: Semaphore::new(MAX_CONCURRENT_WAVEFORMS),
             scheduler: Mutex::default(),
+            prefer_ipv4_until: Mutex::default(),
             scan: AsyncMutex::new(()),
             failures: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
@@ -822,16 +895,23 @@ impl AudioCache {
         cancel: &CancellationToken,
     ) -> anyhow::Result<PathBuf> {
         let mut deadline = None;
-        let mut delays = RETRY_DELAYS.iter();
+        let mut delays = RETRY_DELAYS.into_iter();
+        // A job can override the shared preference for its remaining attempts.
+        enum Route {
+            Automatic,
+            RetryIpv4,
+            Ipv4Unreachable,
+        }
+        let mut route = Route::Automatic;
         // The failure being retried, which stands if the retry can't start in time.
-        let mut retrying: Option<anyhow::Error> = None;
-        loop {
+        let mut retrying = None;
+        let (error, preferred) = loop {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => anyhow::bail!("cancelled"),
                 _ = start.notified() => {},
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() =>
-                    return Err(retrying.take().unwrap()),
+                    break retrying.take().unwrap(),
             }
             // A download that finished just before this one was registered, or by another process.
             if let Some(path) = self.cached(id).await {
@@ -839,27 +919,57 @@ impl AudioCache {
             }
             let deadline =
                 *deadline.get_or_insert_with(|| tokio::time::Instant::now() + DOWNLOAD_TIMEOUT);
+            let ipv4 = match route {
+                Route::Automatic => self
+                    .prefer_ipv4_until
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|until| Instant::now() < until),
+                Route::RetryIpv4 => true,
+                Route::Ipv4Unreachable => false,
+            };
+            let preferred = ipv4 && matches!(route, Route::Automatic);
             let result = self
-                .download_once(id, tokio::time::sleep_until(deadline), cancel)
+                .download_once(id, ipv4, tokio::time::sleep_until(deadline), cancel)
                 .await;
             match result {
-                Err(e) if is_transient(&e) => {
+                Ok(path) if matches!(route, Route::RetryIpv4) => {
+                    *self.prefer_ipv4_until.lock().unwrap() = Some(Instant::now() + IPV4_TTL);
+                    return Ok(path);
+                }
+                Err(mut e) if is_transient(&e) => {
+                    let switch =
+                        !ipv4 && matches!(route, Route::Automatic) && e.is::<YouTubeRefused>();
+                    if switch {
+                        route = Route::RetryIpv4;
+                    } else if ipv4 && connection_failed(&e) {
+                        *self.prefer_ipv4_until.lock().unwrap() = None;
+                        // If the fallback couldn't connect, retain the original refusal
+                        // in case there's no time or attempt left for normal mode.
+                        if matches!(route, Route::RetryIpv4) {
+                            e = YouTubeRefused.into();
+                        }
+                        route = Route::Ipv4Unreachable;
+                    }
                     let Some(delay) = delays
                         .next()
-                        .filter(|d| tokio::time::Instant::now() + **d < deadline)
+                        .map(|delay| if switch { Duration::ZERO } else { delay })
+                        .filter(|d| tokio::time::Instant::now() + *d < deadline)
                     else {
-                        return Err(e);
+                        break (e, preferred);
                     };
                     tracing::info!("Audio download of {id} failed, retrying: {e:#}");
                     self.report(id, AudioDownloadStatus::Queued, None, None);
-                    {
-                        let mut scheduler = self.scheduler.lock().unwrap();
-                        scheduler.jobs.get_mut(id).unwrap().phase = Phase::Backoff;
-                        scheduler.schedule();
-                    }
-                    tokio::select! {
-                        _ = cancel.cancelled() => return Err(e),
-                        _ = tokio::time::sleep(*delay) => {}
+                    if !delay.is_zero() {
+                        {
+                            let mut scheduler = self.scheduler.lock().unwrap();
+                            scheduler.jobs.get_mut(id).unwrap().phase = Phase::Backoff;
+                            scheduler.schedule();
+                        }
+                        tokio::select! {
+                            _ = cancel.cancelled() => return Err(e),
+                            _ = tokio::time::sleep(delay) => {}
+                        }
                     }
                     let mut scheduler = self.scheduler.lock().unwrap();
                     let order = scheduler.next_order;
@@ -868,17 +978,24 @@ impl AudioCache {
                     job.order = order;
                     job.phase = Phase::Waiting;
                     scheduler.schedule();
-                    retrying = Some(e);
+                    retrying = Some((e, preferred));
                 }
                 result => return result,
             }
+        };
+        // Exhausting the budget on a previously working IPv4 address should
+        // let the next download try normal address selection again.
+        if preferred && error.is::<YouTubeRefused>() {
+            *self.prefer_ipv4_until.lock().unwrap() = None;
         }
+        Err(error)
     }
 
     /// Runs yt-dlp once, until `deadline` at the latest.
     async fn download_once(
         &self,
         id: &str,
+        ipv4: bool,
         deadline: impl std::future::Future<Output = ()>,
         cancel: &CancellationToken,
     ) -> anyhow::Result<PathBuf> {
@@ -893,6 +1010,9 @@ impl AudioCache {
         let mut command = tokio::process::Command::new(&self.yt_dlp);
         #[cfg(unix)]
         command.process_group(0);
+        if ipv4 {
+            command.arg("--force-ipv4");
+        }
         let mut child = command
             .arg("--ignore-config")
             .args(["--no-playlist", "--no-mtime", "--quiet"])
@@ -918,6 +1038,7 @@ impl AudioCache {
         let stdout = child.stdout.take().context("no yt-dlp stdout")?;
         let mut stderr_pipe = child.stderr.take().context("no yt-dlp stderr")?;
 
+        let first_progress = Notify::new();
         let progress = async {
             let mut lines = BufReader::new(stdout).lines();
             let mut last_report: Option<Instant> = None;
@@ -925,25 +1046,39 @@ impl AudioCache {
                 let Some(fraction) = parse_progress(&line) else {
                     continue;
                 };
+                if last_report.is_none() {
+                    first_progress.notify_one();
+                }
                 if last_report.is_none_or(|at| at.elapsed() >= PROGRESS_INTERVAL) {
                     last_report = Some(Instant::now());
                     self.report(id, AudioDownloadStatus::Downloading, fraction, None);
                 }
             }
         };
-        let stderr = async {
-            let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf).await;
-            buf
+        let mut stderr = Vec::new();
+        let timeout = async {
+            tokio::pin!(deadline);
+            if ipv4 {
+                tokio::select! {
+                    _ = &mut deadline => return,
+                    _ = tokio::time::sleep(IPV4_START_TIMEOUT) => return,
+                    _ = first_progress.notified() => {}
+                }
+            }
+            deadline.await;
         };
-        let (_, stderr, status) = tokio::select! {
-            result = async { tokio::join!(progress, stderr, child.wait()) } => result,
+        let (_, _, status) = tokio::select! {
+            result = async { tokio::join!(progress, stderr_pipe.read_to_end(&mut stderr), child.wait()) } => result,
             _ = cancel.cancelled() => {
                 stop_transfer(&mut child, pid).await;
                 anyhow::bail!("cancelled");
             }
-            _ = deadline => {
+            _ = timeout => {
                 stop_transfer(&mut child, pid).await;
+                tracing::warn!("yt-dlp timed out for {id} (force IPv4: {ipv4}): {}", String::from_utf8_lossy(&stderr));
+                if ipv4 {
+                    anyhow::bail!("yt-dlp failed: IPv4 download timed out");
+                }
                 anyhow::bail!("yt-dlp timed out");
             }
         };
@@ -951,13 +1086,8 @@ impl AudioCache {
 
         if !status.success() {
             let stderr = String::from_utf8_lossy(&stderr);
-            let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
-            let message = lines
-                .clone()
-                .rfind(|l| l.starts_with("ERROR:"))
-                .or_else(|| lines.next_back())
-                .unwrap_or("no error output");
-            anyhow::bail!("yt-dlp failed: {message}");
+            tracing::warn!("yt-dlp failed for {id} (force IPv4: {ipv4}): {stderr}");
+            return Err(download_error(&stderr));
         }
 
         {
@@ -1519,6 +1649,197 @@ exit 1"#,
     }
 
     #[cfg(unix)]
+    async fn ipv4_test_cache(dir: &Path) -> Arc<AudioCache> {
+        let tool = fake_yt_dlp(
+            dir,
+            r#"
+mode=normal
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --force-ipv4) mode=ipv4;;
+    --output) out="$2";;
+  esac
+  url="$1"
+  shift
+done
+echo "$mode" >> "${0%/*}/modes"
+case "$mode:${url##*=}" in
+  normal:refused*)
+    echo "WARNING: [youtube] Unable to download API page: HTTP Error 403: Forbidden" >&2
+    echo "WARNING: Only images are available for download" >&2
+    echo "ERROR: [youtube] Requested format is not available. Use --list-formats" >&2
+    exit 1;;
+  ipv4:offline*)
+    echo "ERROR: [youtube] Unable to download webpage: [Errno 51] Network is unreachable" >&2
+    exit 1;;
+  ipv4:warning*)
+    echo "WARNING: [youtube] Unable to download API page: Failed to establish a new connection: [Errno 51] Network is unreachable" >&2
+    echo "ERROR: [youtube] Failed to extract any player response; please report this issue" >&2
+    exit 1;;
+  ipv4:timeout*)
+    echo "ERROR: [youtube] Unable to download API page: (<HTTPSConnection(...)>, 'Connection to www.youtube.com timed out. (connect timeout=20.0)')" >&2
+    exit 1;;
+  ipv4:missing*)
+    echo "ERROR: No remote IPv4 addresses available for connect" >&2
+    exit 1;;
+  ipv4:hang*) exec sleep 15;;
+  ipv4:slow*)
+    echo "stereo-progress downloading 1 10 NA"
+    sleep 3.2;;
+esac
+printf audio > "${out%/*}/audio.m4a"
+"#,
+        );
+        Arc::new(AudioCache::new(dir.into(), u64::MAX, tool).await.unwrap())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retries_api_refusal_and_remembers_ipv4_until_expiry_or_connection_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ipv4_test_cache(dir.path()).await;
+        let modes = || std::fs::read_to_string(dir.path().join("modes")).unwrap();
+        cache.get("refused0001").await.unwrap();
+        cache.get("healthy0001").await.unwrap();
+        assert_eq!(modes(), "normal\nipv4\nipv4\n");
+
+        *cache.prefer_ipv4_until.lock().unwrap() = Some(Instant::now());
+        cache.get("refused0002").await.unwrap();
+        assert_eq!(modes(), "normal\nipv4\nipv4\nnormal\nipv4\n");
+
+        cache.get("offline0001").await.unwrap();
+        cache.get("healthy0002").await.unwrap();
+        assert!(modes().ends_with("ipv4\nnormal\nnormal\n"));
+        assert!(cache.prefer_ipv4_until.lock().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preferred_ipv4_falls_back_on_connect_errors_and_stalled_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ipv4_test_cache(dir.path()).await;
+        let modes = dir.path().join("modes");
+        for id in [
+            "warning0001",
+            "timeout0001",
+            "missing0001",
+            "hang0000001",
+            "slow0000001",
+        ] {
+            std::fs::write(&modes, []).unwrap();
+            *cache.prefer_ipv4_until.lock().unwrap() = Some(Instant::now() + IPV4_TTL);
+            tokio::time::timeout(Duration::from_secs(10), cache.get(id))
+                .await
+                .unwrap()
+                .unwrap();
+            let started = id == "slow0000001";
+            assert_eq!(
+                std::fs::read_to_string(&modes).unwrap(),
+                if started { "ipv4\n" } else { "ipv4\nnormal\n" },
+                "{id}"
+            );
+            assert_eq!(
+                cache.prefer_ipv4_until.lock().unwrap().is_some(),
+                started,
+                "{id}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_ipv4_fallback_returns_to_normal_and_preserves_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = fake_yt_dlp(
+            dir.path(),
+            r#"
+case "$*" in
+  *--force-ipv4*) echo ipv4 >> "${0%/*}/modes"; exec sleep 15;;
+esac
+echo normal >> "${0%/*}/modes"
+case "$*" in *late403*)
+  if [ ! -f "${0%/*}/retried" ]; then
+    touch "${0%/*}/retried"
+    echo "ERROR: HTTP Error 503" >&2
+    exit 1
+  fi;;
+esac
+echo "WARNING: [youtube] Unable to download API page: HTTP Error 403: Forbidden" >&2
+echo "ERROR: [youtube] Failed to extract any player response; please report this issue" >&2
+exit 1
+"#,
+        );
+        let cache = Arc::new(
+            AudioCache::new(dir.path().into(), u64::MAX, tool)
+                .await
+                .unwrap(),
+        );
+        let error = tokio::time::timeout(Duration::from_secs(10), cache.get("refused0001"))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("YouTube refused the download (403)"));
+        assert!(cache.failures.lock().unwrap()["refused0001"].transient);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("modes")).unwrap(),
+            "normal\nipv4\nnormal\n"
+        );
+        // A 403 on the second attempt leaves no attempt after the IPv4 timeout.
+        let error = cache.get("late4030001").await.unwrap_err();
+        assert!(error.contains("YouTube refused the download (403)"));
+        assert!(cache.failures.lock().unwrap()["late4030001"].transient);
+        assert!(!is_transient(&download_error(
+            "ERROR: [youtube] Failed to extract any player response"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn format_error_requires_an_api_refusal_to_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = fake_yt_dlp(
+            dir.path(),
+            r#"
+echo run >> "${0%/*}/runs"
+case "$*" in *refused*)
+  echo "WARNING: [youtube] Unable to download API page: HTTP Error 403: Forbidden" >&2;;
+esac
+echo "ERROR: [youtube] Requested format is not available" >&2
+exit 1
+"#,
+        );
+        let cache = Arc::new(
+            AudioCache::new(dir.path().into(), u64::MAX, tool)
+                .await
+                .unwrap(),
+        );
+        let runs = || {
+            std::fs::read_to_string(dir.path().join("runs"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let error = cache.get("missing0001").await.unwrap_err();
+        assert!(error.contains("Requested format is not available"));
+        assert!(!cache.failures.lock().unwrap()["missing0001"].transient);
+        assert_eq!(runs(), 1);
+
+        let error = cache.get("refused0001").await.unwrap_err();
+        assert_eq!(
+            &*error,
+            "YouTube refused the download (403). Try again later, or update yt-dlp."
+        );
+        assert!(cache.failures.lock().unwrap()["refused0001"].transient);
+        assert_eq!(runs(), 4);
+        assert!(cache.prefer_ipv4_until.lock().unwrap().is_none());
+
+        *cache.prefer_ipv4_until.lock().unwrap() = Some(Instant::now() + IPV4_TTL);
+        cache.get("refused0002").await.unwrap_err();
+        assert_eq!(runs(), 7);
+        assert!(cache.prefer_ipv4_until.lock().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn retries_transient_failures() {
         let tools = tempfile::tempdir().unwrap();
@@ -1548,7 +1869,7 @@ fi
         let tools = tempfile::tempdir().unwrap();
         let yt_dlp = fake_yt_dlp(
             tools.path(),
-            r#"echo run >> "$(dirname "$0")/runs"
+            r#"case "$*" in *--force-ipv4*) echo ipv4;; *) echo normal;; esac >> "$(dirname "$0")/runs"
 echo "ERROR: unable to download video data: HTTP Error 403: Forbidden" >&2
 exit 1"#,
         );
@@ -1559,7 +1880,7 @@ exit 1"#,
         );
         cache.get("xxxxxxxxxxx").await.unwrap_err();
         let runs = std::fs::read_to_string(tools.path().join("runs")).unwrap();
-        assert_eq!(runs.lines().count(), 3, "gives up after two retries");
+        assert_eq!(runs, "normal\nipv4\nipv4\n");
         let expires = cache.failures.lock().unwrap()["xxxxxxxxxxx"].expires;
         assert!(expires <= Instant::now() + TRANSIENT_FAILURE_TTL);
     }
@@ -1582,6 +1903,9 @@ exit 1"#,
             assert!(!is_transient(&failed(message)), "{message}");
         }
         assert!(!is_transient(&anyhow::anyhow!("yt-dlp timed out")));
+        assert!(!is_transient(&download_error(
+            "WARNING: Unable to download API page: Network is unreachable\nERROR: Requested format is not available"
+        )));
     }
 
     #[cfg(unix)]
@@ -1593,7 +1917,7 @@ exit 1"#,
             tools.path(),
             &format!(
                 r#"case "$*" in *failfail*)
-  echo "ERROR: unable to download video data: HTTP Error 403: Forbidden" >&2
+  echo "ERROR: HTTP Error 503: Service Unavailable" >&2
   exit 1;;
 esac
 {WRITE_OUTPUT}"#
@@ -1793,6 +2117,12 @@ esac
                 let tool = fake_yt_dlp(
                     dir.path(),
                     r#"
+if [ -f "${0%/*}/refuse" ]; then
+  case "$*" in *--force-ipv4*) ;; *)
+    echo "ERROR: unable to download video data: HTTP Error 403: Forbidden" >&2
+    exit 1;;
+  esac
+fi
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--output" ]; then out="$2"; fi
   url="$1"
@@ -2015,6 +2345,33 @@ exit 1
         }
 
         #[tokio::test]
+        async fn cancellation_during_ipv4_retry_cleans_up() {
+            let slow = SlowDownloads::new().await;
+            std::fs::write(slow.dir.path().join("refuse"), []).unwrap();
+            slow.use_wrapper(3);
+            slow.cache.download_in_background(&id(3));
+            slow.started(&[3]).await;
+            slow.cache.stop_downloads().await;
+            slow.assert_stopped(3);
+            slow.finish(&[]).await;
+            assert!(slow.cache.active.lock().unwrap().is_empty());
+            assert!(slow.cache.prefer_ipv4_until.lock().unwrap().is_none());
+        }
+
+        #[tokio::test]
+        async fn ipv4_deadline_is_transient() {
+            let slow = SlowDownloads::new().await;
+            let error = slow
+                .cache
+                .download_once(&id(3), true, slow.started(&[3]), &CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(connection_failed(&error));
+            assert!(is_transient(&error));
+            slow.finish(&[]).await;
+        }
+
+        #[tokio::test]
         async fn timeout_stops_the_wrapper_and_its_child() {
             let slow = SlowDownloads::new().await;
             slow.use_wrapper(3);
@@ -2022,7 +2379,7 @@ exit 1
             let deadline = slow.started(&[3]);
             let error = slow
                 .cache
-                .download_once(&id(3), deadline, &CancellationToken::new())
+                .download_once(&id(3), false, deadline, &CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(error.to_string(), "yt-dlp timed out");
