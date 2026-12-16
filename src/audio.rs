@@ -41,7 +41,7 @@ use futures::{
 use serde::Deserialize;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    sync::{broadcast, Mutex as AsyncMutex, Semaphore},
+    sync::{broadcast, Mutex as AsyncMutex, Notify, Semaphore},
 };
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
@@ -142,6 +142,7 @@ struct Failure {
 
 struct WantedTrack {
     sessions: usize,
+    recovered: Arc<Notify>,
     watcher: tokio::task::JoinHandle<()>,
 }
 
@@ -184,9 +185,18 @@ impl AudioQueue {
             }
         }
         for id in ids.iter().filter(|id| !self.ids.contains(id)) {
-            let track = wanted.entry(id.clone()).or_insert_with(|| WantedTrack {
-                sessions: 0,
-                watcher: tokio::spawn(self.cache.clone().keep_downloaded(id.clone())),
+            let track = wanted.entry(id.clone()).or_insert_with(|| {
+                let recovered = Arc::new(Notify::new());
+                let watcher = tokio::spawn(
+                    self.cache
+                        .clone()
+                        .keep_downloaded(id.clone(), recovered.clone()),
+                );
+                WantedTrack {
+                    sessions: 0,
+                    watcher,
+                    recovered,
+                }
             });
             track.sessions += 1;
         }
@@ -462,7 +472,7 @@ impl AudioCache {
     }
 
     /// Another process can remove a file even while this cache protects it.
-    async fn keep_downloaded(self: Arc<Self>, id: String) {
+    async fn keep_downloaded(self: Arc<Self>, id: String, recovered: Arc<Notify>) {
         let check_interval = if cfg!(test) {
             Duration::from_millis(50)
         } else {
@@ -474,19 +484,13 @@ impl AudioCache {
                     tokio::time::sleep_until(failure.expires.into()).await;
                     continue;
                 }
-                // A manual or on-demand attempt may succeed or replace this
-                // permanent failure with one we should retry.
+                // A later manual or on-demand download can succeed and lose
+                // its file between polls. Also check for another process's file.
                 while self.cached(&id).await.is_none() {
-                    if self
-                        .failures
-                        .lock()
-                        .unwrap()
-                        .get(&id)
-                        .is_some_and(|f| f.transient)
-                    {
-                        continue 'watch;
+                    tokio::select! {
+                        _ = recovered.notified() => continue 'watch,
+                        _ = tokio::time::sleep(check_interval) => {}
                     }
-                    tokio::time::sleep(check_interval).await;
                 }
             }
             tokio::time::sleep(check_interval).await;
@@ -553,6 +557,12 @@ impl AudioCache {
                         }
                     }
                     this.in_flight.lock().unwrap().remove(&id);
+                    // A success or a retryable error supersedes a permanent failure.
+                    if result.as_ref().err().is_none_or(|f| f.transient) {
+                        if let Some(track) = this.wanted.lock().unwrap().get(&id) {
+                            track.recovered.notify_one();
+                        }
+                    }
                     result
                 });
                 async move {
@@ -1550,6 +1560,15 @@ exit 1"#,
             std::fs::read_to_string(tools.path().join("runs")).unwrap(),
             "run\n"
         );
+
+        // A successful on-demand attempt ends the permanent failure even
+        // if another process removes the file before the next check.
+        fake_yt_dlp(tools.path(), WRITE_OUTPUT);
+        let file = cache.get(id).await.unwrap();
+        std::fs::remove_file(&file).unwrap();
+        wait_for_status(&mut updates, AudioDownloadStatus::Done).await;
+        wait_for_status(&mut updates, AudioDownloadStatus::Done).await;
+        assert!(file.exists());
     }
 
     #[tokio::test]
