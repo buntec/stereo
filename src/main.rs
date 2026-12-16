@@ -433,11 +433,28 @@ async fn remove_tailnet_route() {
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("installing the SIGTERM handler");
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("installing the SIGTERM handler");
+        // Downloads have separate process groups and won't get the terminal's
+        // hangup. Preserve an inherited ignore disposition (e.g. nohup).
+        let hangup = async {
+            let ignored = unsafe {
+                let mut action = std::mem::zeroed::<libc::sigaction>();
+                libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut action) == 0
+                    && action.sa_sigaction == libc::SIG_IGN
+            };
+            if ignored {
+                std::future::pending::<()>().await;
+            }
+            signal(SignalKind::hangup())
+                .expect("installing the SIGHUP handler")
+                .recv()
+                .await;
+        };
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {}
+            _ = hangup => {}
         }
     }
     #[cfg(not(unix))]

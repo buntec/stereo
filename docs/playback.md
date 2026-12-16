@@ -33,8 +33,8 @@
 
   On Unix each transfer runs in a separate process group so cancellation and timeouts
   can stop a wrapper and its workers together. The backend stops downloads on shutdown,
-  including SIGTERM and the desktop launcher's stdin closing. On Windows cancellation
-  and timeouts use `taskkill /T /F` to include child processes.
+  including SIGTERM, terminal hangup and the desktop launcher's stdin closing.
+  On Windows cancellation and timeouts use `taskkill /T /F` to include child processes.
 
   Download progress (parsed from yt-dlp's `--progress-template` output) is broadcast to every
   WebSocket session as `MsgServer::AudioDownload`, with a snapshot of unfinished downloads on
