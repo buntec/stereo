@@ -298,6 +298,8 @@
 /* A candidate video's thumbnail in the change-video dialog (ChangeVideoDialog.tsx). */
 .video-thumbnail {
   flex: none;
+  /* RadioListItem groups the radio and thumbnail in one slot without a gap. */
+  margin-inline-start: var(--spacing-2);
   width: var(--spacing-12);
   aspect-ratio: 4 / 3;
   object-fit: cover;
