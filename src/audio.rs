@@ -143,8 +143,15 @@ struct Failure {
 
 struct WantedTrack {
     positions: [usize; 3],
+    checking: bool,
     recovered: Arc<Notify>,
     watcher: tokio::task::JoinHandle<()>,
+}
+
+impl WantedTrack {
+    fn priority(&self) -> Priority {
+        Priority::Wanted(self.positions.iter().position(|&n| n > 0).unwrap())
+    }
 }
 
 /// Owned by a WebSocket session. Overlapping queues share one watcher per video.
@@ -195,6 +202,7 @@ impl AudioQueue {
                 );
                 WantedTrack {
                     positions: [0; 3],
+                    checking: true,
                     watcher,
                     recovered,
                 }
@@ -236,6 +244,7 @@ struct Scheduler {
     requests: HashMap<String, usize>,
     jobs: HashMap<String, Job>,
     next_order: u64,
+    stopping: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -246,6 +255,14 @@ enum Priority {
 }
 
 impl Scheduler {
+    // No job will be registered for a cache hit or a remembered failure.
+    fn checked(&mut self, id: &str) {
+        if let Some(track) = self.wanted.get_mut(id).filter(|track| track.checking) {
+            track.checking = false;
+            self.schedule();
+        }
+    }
+
     // Reserve slots under the same lock as queue changes and request registration.
     // A cancelled job keeps its slot until the worker has cleaned up.
     fn schedule(&mut self) {
@@ -254,8 +271,11 @@ impl Scheduler {
         let mut waiting = Vec::new();
         let mut interruptible = Vec::new();
         for (id, job) in &mut self.jobs {
-            let priority = if let Some(track) = self.wanted.get(id) {
-                Priority::Wanted(track.positions.iter().position(|&n| n > 0).unwrap())
+            let priority = if let Some(track) = self.wanted.get_mut(id) {
+                if !job.cancel.is_cancelled() {
+                    track.checking = false;
+                }
+                track.priority()
             } else if self.requests.contains_key(id) {
                 Priority::Requested
             } else {
@@ -276,8 +296,19 @@ impl Scheduler {
                 _ => {}
             }
         }
+        // The watchers check disk concurrently. A later track can finish its check
+        // first, but mustn't take the last slot ahead of an unresolved current track.
+        let checking = self
+            .wanted
+            .values()
+            .filter(|track| track.checking)
+            .map(WantedTrack::priority)
+            .min();
         waiting.sort_unstable_by_key(|(priority, job)| (*priority, job.order));
         for (priority, job) in waiting {
+            if checking.is_some_and(|pending| pending < priority) {
+                break;
+            }
             if free > 0 {
                 free -= 1;
                 job.phase = Phase::Running;
@@ -358,6 +389,14 @@ pub async fn init(settings: &Settings) {
             let _ = CACHE.set(Arc::new(cache));
         }
         Err(e) => tracing::warn!("Audio downloads disabled: {e:#}"),
+    }
+}
+
+/// Downloads have their own process groups. Stop them before the backend exits,
+/// including when the desktop launcher closes stdin.
+pub async fn shutdown() {
+    if let Some(cache) = CACHE.get() {
+        cache.stop_downloads().await;
     }
 }
 
@@ -586,6 +625,27 @@ impl AudioCache {
         }
     }
 
+    async fn stop_downloads(&self) {
+        let downloads = {
+            let mut scheduler = self.scheduler.lock().unwrap();
+            scheduler.stopping = true;
+            scheduler
+                .jobs
+                .values()
+                .map(|job| {
+                    job.cancel.cancel();
+                    job.result.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        if tokio::time::timeout(Duration::from_secs(3), futures::future::join_all(downloads))
+            .await
+            .is_err()
+        {
+            tracing::warn!("Timed out stopping audio downloads");
+        }
+    }
+
     fn download_in_background(self: &Arc<Self>, id: &str) {
         let demand = self.demand(id);
         self.failures.lock().unwrap().remove(id);
@@ -631,6 +691,7 @@ impl AudioCache {
             let download = if let Some(download) = existing {
                 download
             } else if let Some(path) = self.cached(id).await {
+                self.scheduler.lock().unwrap().checked(id);
                 return Ok(path);
             } else {
                 self.enqueue(id, prefetch)?
@@ -648,7 +709,15 @@ impl AudioCache {
         let mut failures = self.failures.lock().unwrap();
         let now = Instant::now();
         failures.retain(|_, failure| failure.expires > now);
+        if scheduler.stopping {
+            return Err(Failure {
+                error: "Server shutting down".into(),
+                transient: false,
+                expires: now,
+            });
+        }
         if let Some(failure) = failures.get(id) {
+            scheduler.checked(id);
             return Err(failure.clone());
         }
         if let Some(job) = scheduler.jobs.get(id) {
@@ -769,7 +838,9 @@ impl AudioCache {
             }
             let deadline =
                 *deadline.get_or_insert_with(|| tokio::time::Instant::now() + DOWNLOAD_TIMEOUT);
-            let result = self.download_once(id, deadline, cancel).await;
+            let result = self
+                .download_once(id, tokio::time::sleep_until(deadline), cancel)
+                .await;
             match result {
                 Err(e) if is_transient(&e) => {
                     let Some(delay) = delays
@@ -807,7 +878,7 @@ impl AudioCache {
     async fn download_once(
         &self,
         id: &str,
-        deadline: tokio::time::Instant,
+        deadline: impl std::future::Future<Output = ()>,
         cancel: &CancellationToken,
     ) -> anyhow::Result<PathBuf> {
         // Before the transfer starts, yt-dlp spends a few seconds extracting the stream URL.
@@ -818,7 +889,10 @@ impl AudioCache {
             .tempdir_in(&self.dir)
             .context("can't create download directory")?;
         anyhow::ensure!(!cancel.is_cancelled(), "cancelled");
-        let mut child = tokio::process::Command::new(&self.yt_dlp)
+        let mut command = tokio::process::Command::new(&self.yt_dlp);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command
             .arg("--ignore-config")
             .args(["--no-playlist", "--no-mtime", "--quiet"])
             // `--progress` overrides `--quiet` for progress, which then goes to stdout.
@@ -838,6 +912,8 @@ impl AudioCache {
             .kill_on_drop(true)
             .spawn()
             .context("can't run yt-dlp")?;
+        // Keep the group id even if the wrapper exits before its pipes close.
+        let pid = child.id().context("no yt-dlp process id")?;
         let stdout = child.stdout.take().context("no yt-dlp stdout")?;
         let mut stderr_pipe = child.stderr.take().context("no yt-dlp stderr")?;
 
@@ -862,11 +938,11 @@ impl AudioCache {
         let (_, stderr, status) = tokio::select! {
             result = async { tokio::join!(progress, stderr, child.wait()) } => result,
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
+                stop_transfer(&mut child, pid).await;
                 anyhow::bail!("cancelled");
             }
-            _ = tokio::time::sleep_until(deadline) => {
-                let _ = child.kill().await;
+            _ = deadline => {
+                stop_transfer(&mut child, pid).await;
                 anyhow::bail!("yt-dlp timed out");
             }
         };
@@ -1060,6 +1136,36 @@ impl AudioCache {
         }
         result
     }
+}
+
+/// A standalone yt-dlp can be a bootloader waiting for the actual downloader.
+/// Allow it to clean up its extracted files, then stop any remaining helpers.
+#[cfg(unix)]
+async fn stop_transfer(child: &mut tokio::process::Child, pid: u32) {
+    let group = pid as libc::pid_t;
+    let signal = |sig| unsafe { libc::killpg(group, sig) };
+    for sig in [libc::SIGTERM, libc::SIGKILL] {
+        signal(sig);
+        for _ in 0..25 {
+            let _ = child.try_wait();
+            if signal(0) != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    // Orphaned zombies may remain visible until the system reaps them.
+    let _ = child.wait().await;
+}
+
+#[cfg(windows)]
+async fn stop_transfer(child: &mut tokio::process::Child, pid: u32) {
+    let _ = tokio::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .await;
+    let _ = child.kill().await;
 }
 
 /// The id of the track whose audio is at `path`, if it's a cached audio file.
@@ -1693,6 +1799,16 @@ while [ "$#" -gt 0 ]; do
 done
 id="${url##*=}"
 cd "${0%/*}"
+if [ -f "$id.wrapper" ]; then
+  # A helper that outlives a TERM sent to the wrapper.
+  (trap '' TERM; echo ready > "$id.ready"; exec sleep 15) &
+  helper=$!
+  echo "$helper" > "$id.child"
+  while [ ! -f "$id.ready" ]; do sleep 0.01; done
+  echo "$$" >> "$id.started"
+  wait "$helper"
+  exit 1
+fi
 echo "$$" >> "$id.started"
 while [ ! -f "$id.go" ] && [ -d "${out%/*}" ]; do sleep 0.02; done
 printf audio > "${out%/*}/audio.m4a"
@@ -1762,12 +1878,142 @@ printf audio > "${out%/*}/audio.m4a"
                     .starts_with(".dl-")));
             }
 
+            fn use_wrapper(&self, n: usize) {
+                std::fs::write(self.dir.path().join(format!("{}.wrapper", id(n))), "").unwrap();
+            }
+
+            fn assert_stopped(&self, n: usize) {
+                for suffix in ["started", "child"] {
+                    let pid = std::fs::read_to_string(
+                        self.dir.path().join(format!("{}.{suffix}", id(n))),
+                    )
+                    .unwrap();
+                    let pid: libc::pid_t = pid.trim().parse().unwrap();
+                    assert_ne!(
+                        unsafe { libc::kill(pid, 0) },
+                        0,
+                        "{suffix} {pid} still running"
+                    );
+                }
+            }
+
             async fn block_slots(&self) {
                 for n in 20..23 {
                     self.cache.download_in_background(&id(n));
                 }
                 self.started(&[20, 21, 22]).await;
             }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn current_always_gets_the_only_free_slot_on_a_new_queue() {
+            let slow = SlowDownloads::new().await;
+            for n in [20, 21] {
+                slow.cache.download_in_background(&id(n));
+            }
+            slow.started(&[20, 21]).await;
+            let mut queue = session(&slow.cache);
+            for current in (100..220).step_by(3) {
+                let tracks = [current, current + 1, current + 2];
+                want(&mut queue, &tracks);
+                let started = |n| slow.dir.path().join(format!("{}.started", id(n))).exists();
+                slow.until(|| tracks.into_iter().any(started)).await;
+                assert!(started(current), "lost the slot for {current}");
+                want(&mut queue, &[]);
+                slow.release(current);
+                slow.until(|| slow.cache.scheduler.lock().unwrap().jobs.len() == 2)
+                    .await;
+            }
+            slow.finish(&[20, 21]).await;
+        }
+
+        #[tokio::test]
+        async fn cache_hits_and_remembered_failures_unblock_lower_priorities() {
+            let slow = SlowDownloads::new().await;
+            let cache = &slow.cache;
+            std::fs::write(cache.dir.join(format!("{}.m4a", id(1))), "audio").unwrap();
+            cache.failures.lock().unwrap().insert(
+                id(2),
+                Failure {
+                    expires: Instant::now() + FAILURE_TTL,
+                    transient: false,
+                    error: "unavailable".into(),
+                },
+            );
+            let mut updates = cache.updates.subscribe();
+            let mut queue = session(cache);
+            want(&mut queue, &[1, 2, 3]);
+            slow.started(&[3]).await;
+            while let Ok(event) = updates.try_recv() {
+                if let CacheEvent::Download(update) = event {
+                    assert_eq!(update.yt_id, id(3));
+                }
+            }
+            cache.failures.lock().unwrap().clear();
+            slow.finish(&[3]).await;
+        }
+
+        #[tokio::test]
+        async fn dropping_during_backoff_clears_progress_without_retry_or_failure() {
+            let slow = SlowDownloads::new().await;
+            fake_yt_dlp(
+                slow.dir.path(),
+                r#"
+echo run >> "${0%/*}/runs"
+echo "ERROR: HTTP Error 403: Forbidden" >&2
+exit 1
+"#,
+            );
+            let cache = &slow.cache;
+            let mut updates = cache.updates.subscribe();
+            let mut queue = session(cache);
+            want(&mut queue, &[1]);
+            slow.until(|| {
+                cache
+                    .scheduler
+                    .lock()
+                    .unwrap()
+                    .jobs
+                    .get(&id(1))
+                    .is_some_and(|job| job.phase == Phase::Backoff)
+            })
+            .await;
+            drop(queue);
+            slow.finish(&[]).await;
+            assert!(cache.subscribe().await.0.downloads.is_empty());
+            assert!(std::iter::from_fn(|| updates.try_recv().ok())
+                .any(|e| e == CacheEvent::Evicted(vec![id(1)])));
+            assert_eq!(
+                std::fs::read_to_string(cache.dir.join("runs")).unwrap(),
+                "run\n"
+            );
+        }
+
+        #[tokio::test]
+        async fn timeout_stops_the_wrapper_and_its_child() {
+            let slow = SlowDownloads::new().await;
+            slow.use_wrapper(3);
+            // Trigger the timeout only once both processes have announced themselves.
+            let deadline = slow.started(&[3]);
+            let error = slow
+                .cache
+                .download_once(&id(3), deadline, &CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "yt-dlp timed out");
+            slow.assert_stopped(3);
+            slow.finish(&[]).await;
+        }
+
+        #[tokio::test]
+        async fn shutdown_stops_protected_downloads_and_their_children() {
+            let slow = SlowDownloads::new().await;
+            slow.use_wrapper(3);
+            slow.cache.download_in_background(&id(3));
+            slow.started(&[3]).await;
+            slow.cache.stop_downloads().await;
+            slow.assert_stopped(3);
+            slow.finish(&[]).await;
         }
 
         #[tokio::test]
@@ -1828,6 +2074,7 @@ printf audio > "${out%/*}/audio.m4a"
         #[tokio::test]
         async fn stale_running_downloads_finish_unless_wanted_work_needs_the_slot() {
             let slow = SlowDownloads::new().await;
+            slow.use_wrapper(3);
             let cache = &slow.cache;
             let mut queue = session(cache);
             let mut other = session(cache);
@@ -1862,14 +2109,7 @@ printf audio > "${out%/*}/audio.m4a"
                 .downloads
                 .iter()
                 .all(|u| u.yt_id != id(3)));
-            let pid = std::fs::read_to_string(slow.dir.path().join(format!("{}.started", id(3))))
-                .unwrap();
-            assert!(!std::process::Command::new("kill")
-                .args(["-0", pid.trim()])
-                .output()
-                .unwrap()
-                .status
-                .success());
+            slow.assert_stopped(3);
             // No queued playback work. Even a manual request waits for a stale transfer.
             drop(other);
             cache.download_in_background(&id(5));

@@ -338,16 +338,7 @@ async fn main() -> anyhow::Result<()> {
             None => std::future::pending().await,
         }
     };
-    // Only --tailscale has something to clean up on a signal, its route; without it, signals keep
-    // their default and end the process at once.
     let tailscale_on = settings.tailscale;
-    let signal = async {
-        if tailscale_on {
-            shutdown_signal().await
-        } else {
-            std::future::pending().await
-        }
-    };
     let stdin_closed = async {
         if cli.exit_with_stdin {
             stdin_closed().await
@@ -358,21 +349,25 @@ async fn main() -> anyhow::Result<()> {
     let result: anyhow::Result<()> = tokio::select! {
         result = axum::serve(listener, router) => result.map_err(Into::into),
         result = tailnet => result.map_err(Into::into).and_then(|r| r.map_err(Into::into)),
-        () = signal => {
-            remove_tailnet_route().await;
+        () = shutdown_signal() => {
+            audio::shutdown().await;
+            if tailscale_on {
+                remove_tailnet_route().await;
+            }
             // As the signal would have, without waiting for blocking tasks as the runtime drops.
             std::process::exit(0);
         }
         () = stdin_closed => {
+            audio::shutdown().await;
             if tailscale_on {
                 remove_tailnet_route().await;
             }
-            // The app that would have ended our yt-dlp downloads is gone, and exiting skips
-            // their `kill_on_drop`.
+            // Also clean up any other children still in the backend's group.
             end_own_process_group();
             std::process::exit(0);
         }
     };
+    audio::shutdown().await;
     if tailscale_on {
         remove_tailnet_route().await;
     }
@@ -406,7 +401,7 @@ async fn stdin_closed() {
     let _ = on_closed.await;
 }
 
-/// Ends the other processes of our process group, e.g. yt-dlp downloads, when we lead it, as we do
+/// Ends the other processes of our process group when we lead it, as we do
 /// when the desktop app starts us. A group we don't lead, e.g. a shell pipeline's, isn't ours.
 fn end_own_process_group() {
     #[cfg(unix)]

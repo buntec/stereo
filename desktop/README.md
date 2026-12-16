@@ -41,8 +41,8 @@ localStorage (grid state, settings), across launches.
 focuses the window of the one already running: the backend it started stops when it quits.
 
 **Quitting on Unix** sends the backend `SIGTERM`, as Ctrl-C would, and waits up to 20 s for it to exit
-(with `--tailscale` it removes its `tailscale serve` route first) before killing what is left of
-its process group, such as yt-dlp downloads.
+before killing what is left of its process group. The backend stops its separate yt-dlp
+process groups and, with `--tailscale`, removes its `tailscale serve` route before exiting.
 
 Give the backend's child processes null stdin. On Windows a child that inherits the
 launcher pipe can prevent shutdown while the backend reads stdin.
