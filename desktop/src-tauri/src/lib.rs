@@ -627,8 +627,8 @@ fn start_backend(
         .args(["--port", &port.to_string(), "--exit-with-stdin"])
         // Where the app looked for a running backend, which may be the launchd service's.
         .args([std::ffi::OsStr::new("--home"), dir.as_os_str()])
-        // Also ends the yt-dlp downloads it started when the app quits (`stop_backend`), or when
-        // it exits by itself and the event loop below drops its child.
+        // Give the backend its own group for cleanup after shutdown (stop_backend).
+        // It stops its separate download groups on SIGTERM or stdin EOF.
         .set_process_group(true)
         .kill_on_drop(true);
     #[cfg(target_os = "macos")]
@@ -762,13 +762,13 @@ fn stderr_text(stderr: &Mutex<VecDeque<String>>) -> String {
 }
 
 /// Stops the backend as Ctrl-C would, giving it time to remove its `--tailscale` route, then ends
-/// what is left of its process group (yt-dlp downloads). `CommandChild::kill`, like dropping it,
+/// what is left of its process group. `CommandChild::kill`, like dropping it,
 /// sends `SIGKILL` to the whole group at once, which would leave the route behind.
 fn stop_backend(child: CommandChild) {
     #[cfg(unix)]
     {
         // Gone once the shell plugin's waiter has reaped it. (Its `Terminated` event can come
-        // later: it waits for the pipes to close, which yt-dlp downloads may hold open.)
+        // later: it waits for the pipes to close, which inherited descriptors may hold open.)
         let pid = child.pid() as libc::pid_t;
         let running = || unsafe { libc::kill(pid, 0) } == 0;
         // Only to the backend itself: its group also holds the `tailscale` CLI it cleans up with.
