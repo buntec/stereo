@@ -688,13 +688,14 @@ impl AudioCache {
                 .jobs
                 .get(id)
                 .map(|job| job.result.clone());
-            let download = if let Some(download) = existing {
-                download
-            } else if let Some(path) = self.cached(id).await {
+            // Another backend may have published the file while our job was queued.
+            if let Some(path) = self.cached(id).await {
                 self.scheduler.lock().unwrap().checked(id);
                 return Ok(path);
-            } else {
-                self.enqueue(id, prefetch)?
+            }
+            let download = match existing {
+                Some(download) => download,
+                None => self.enqueue(id, prefetch)?,
             };
             // A new requester may join a job already committed to cancellation.
             // Wait for cleanup and the progress reset before starting its replacement.
@@ -1925,6 +1926,30 @@ printf audio > "${out%/*}/audio.m4a"
                     .await;
             }
             slow.finish(&[20, 21]).await;
+        }
+
+        #[tokio::test]
+        async fn playback_uses_a_file_cached_elsewhere_while_queued() {
+            let slow = SlowDownloads::new().await;
+            slow.block_slots().await;
+            let cache = &slow.cache;
+            let mut queue = session(cache);
+            want(&mut queue, &[1]);
+            slow.queued(&[1]).await;
+
+            // Another backend shares the cache. Playback shouldn't wait for
+            // a slot just to discover that this download is already complete.
+            let path = cache.dir.join(format!("{}.m4a", id(1)));
+            std::fs::write(&path, "audio").unwrap();
+            let response = tokio::time::timeout(
+                Duration::from_secs(1),
+                serve(cache, &id(1), Some(&cache.key), request(Method::GET, None)),
+            )
+            .await
+            .expect("GET waited for a download slot");
+            assert_eq!(response.status(), StatusCode::OK);
+            slow.finish(&[20, 21, 22]).await;
+            assert!(!cache.dir.join(format!("{}.started", id(1))).exists());
         }
 
         #[tokio::test]
