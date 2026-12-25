@@ -3574,11 +3574,9 @@ async fn report_catalog_failure(tx: &mpsc::Sender<MsgServer>, source: &str, e: a
     report_source_failures(tx, &[format!("{source}: {e:#}")]).await;
 }
 
-/// The candidates of `catalogs`, taking one from each in turn so that every source is
-/// represented whatever the limit. Sources waiting for a page, their first included, are passed
-/// over while others have candidates, so a slow source holds up the search only once every
-/// source is waiting. A source whose page fails is reported right away and ends with the
-/// candidates it has.
+/// Sources with candidates ready take turns. A source still waiting for its first page
+/// when the result limit is reached may contribute nothing and is cancelled without warning.
+/// A failed page is reported immediately and the source keeps its remaining candidates.
 fn interleave<'a>(
     client: &'a Arc<Client>,
     tx: &'a mpsc::Sender<MsgServer>,
@@ -4223,10 +4221,32 @@ async fn stream_matched_tracks(
     limit: usize,
     raw_tracks: impl Stream<Item = (RawTrack, Option<usize>)>,
 ) {
-    let matches = raw_tracks
-        .map(|(raw, chart_position)| async move {
-            let vid = find_best_match(client, &raw).await;
+    let lookups = raw_tracks.map(|(raw, chart_position)| {
+        let client = client.clone();
+        async move {
+            let vid = find_best_match(&client, &raw).await;
             (raw, chart_position, vid)
+        }
+    });
+    send_matches(tx, query_id, seen, limit, lookups).await;
+}
+
+type LookupResult = (RawTrack, Option<usize>, anyhow::Result<Option<YTMatch>>);
+
+async fn send_matches<F: std::future::Future<Output = LookupResult>>(
+    tx: &mpsc::Sender<MsgServer>,
+    query_id: i64,
+    seen: &mut HashSet<String>,
+    limit: usize,
+    lookups: impl Stream<Item = F>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    // Count until delivery, including completed confirmations behind a slow lookup.
+    let buffered = AtomicUsize::new(0);
+    let matches = lookups
+        .inspect(|_| {
+            buffered.fetch_add(1, Relaxed);
         })
         .buffered(MATCH_CONCURRENCY);
     let mut matches = std::pin::pin!(matches);
@@ -4241,7 +4261,9 @@ async fn stream_matched_tracks(
     loop {
         let next = tokio::time::timeout(UNCONFIRMED_WAIT, matches.next()).await;
         let Ok(next) = next else {
-            // Don't hide held results for as long as a slow source takes.
+            if buffered.load(Relaxed) != 0 {
+                continue;
+            }
             for result in order.finish() {
                 if !send(result).await {
                     failures.report(tx).await;
@@ -4253,6 +4275,7 @@ async fn stream_matched_tracks(
         let Some((raw, chart_position, vid)) = next else {
             break;
         };
+        buffered.fetch_sub(1, Relaxed);
         let ready = order.next(failures.take(vid).map(|found| {
             let source = raw.source();
             let id = found.video.id.clone();
@@ -4285,7 +4308,7 @@ async fn stream_matched_tracks(
 
 /// How many more raw tracks' matches a result of an unconfirmed version waits for.
 const UNCONFIRMED_HOLD: usize = MATCH_CONCURRENCY;
-/// How long results of an unconfirmed version are held while no further match comes.
+/// How long to wait for more candidates when the ordered lookup buffer is empty.
 const UNCONFIRMED_WAIT: Duration = Duration::from_secs(3);
 
 /// The order in which matches are sent: as they come, except that a result whose version is
@@ -5287,6 +5310,58 @@ mod remix_match_tests {
         assert_eq!(seen.len(), 4);
     }
 
+    async fn lookup_after(delay: Duration, unconfirmed: Option<bool>) -> LookupResult {
+        tokio::time::sleep(delay).await;
+        let raw = RawTrack::Bp(bp_track("Just Like Magic", "Original Mix"));
+        let found = unconfirmed.map(|version_unconfirmed| YTMatch {
+            video: video("Just Like Magic"),
+            version_unconfirmed,
+        });
+        (raw, None, Ok(found))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_lookup_does_not_hide_a_buffered_confirmation() {
+        let lookups = stream::iter([
+            lookup_after(Duration::ZERO, Some(true)),
+            lookup_after(UNCONFIRMED_WAIT + Duration::from_secs(1), None),
+            lookup_after(Duration::from_millis(100), Some(false)),
+        ]);
+        let (tx, mut rx) = mpsc::channel(3);
+        send_matches(&tx, 1, &mut HashSet::new(), 3, lookups).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MsgServer::SearchResult {
+                version_unconfirmed: false,
+                ..
+            })
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_source_releases_held_match_after_timeout() {
+        let lookups =
+            stream::iter([lookup_after(Duration::ZERO, Some(true))]).chain(stream::pending());
+        let (tx, mut rx) = mpsc::channel(1);
+        let start = tokio::time::Instant::now();
+        let mut seen = HashSet::new();
+        tokio::time::timeout(
+            UNCONFIRMED_WAIT + Duration::from_secs(1),
+            send_matches(&tx, 1, &mut seen, 1, lookups),
+        )
+        .await
+        .unwrap();
+        assert!(start.elapsed() >= UNCONFIRMED_WAIT);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MsgServer::SearchResult {
+                version_unconfirmed: true,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn last_match_in_hold_window_can_confirm_a_video() {
         let mut seen = HashSet::new();
@@ -5803,6 +5878,24 @@ mod youtube_failure_tests {
         .await;
         assert_eq!(result.unwrap(), 1);
         assert!(prefer.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_ipv4_failure_preserves_a_renewed_preference() {
+        let original = Instant::now() + Duration::from_secs(60);
+        let renewed = original + YT_IPV4_TTL;
+        let prefer = Mutex::new(Some(original));
+        let preference = &prefer;
+        with_ipv4_fallback(&prefer, |ipv4| async move {
+            if ipv4 {
+                *preference.lock().unwrap() = Some(renewed);
+                return Err(refused());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(*prefer.lock().unwrap(), Some(renewed));
     }
 
     #[tokio::test]

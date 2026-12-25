@@ -92,6 +92,7 @@ opt-level = 3
 opt-level = 3
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 # WebSocket client for end-to-end session tests.
 tokio-tungstenite = "0.30"
 

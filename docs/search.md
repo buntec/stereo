@@ -38,11 +38,13 @@
   Text, label and artist searches don't wait for every source: each source's first request is a
   pending page of its `Catalog`, and `interleave` takes candidates from whichever have answered.
   Each page fetch reports failures directly, even while YouTube matching has a full buffer.
-  Reaching the result limit cancels outstanding page fetches.
+  Reaching the result limit cancels outstanding page fetches without a warning, so a source
+  still waiting for its first page may contribute nothing.
 
   `MatchOrder` gives a confirmed version priority over an unconfirmed match for the same video
-  through the next 12 candidates. Three seconds without another completed lookup releases
-  held results so a slow source can't hide them.
+  through the next 12 candidates. If the search waits three seconds for more candidates with no
+  YouTube lookups left in the ordered buffer, it releases held results. A slow lookup can
+  still have a completed confirmation queued behind it, so the hold continues in that case.
 
   In label and artist searches each source's catalog is a `Catalog`, fetched a page at a time
   as the search uses up candidates (many have no YouTube video or duplicate another source's),
