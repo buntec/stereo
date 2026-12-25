@@ -36,9 +36,13 @@
   results grid sorts them by release date, and failures are reported once at the end.
 
   Text, label and artist searches don't wait for every source: each source's first request is a
-  pending page of its `Catalog`, and `interleave` takes candidates from whichever have answered
-  and reports a failure as it happens. Reaching the result limit aborts sources that haven't
-  answered yet.
+  pending page of its `Catalog`, and `interleave` takes candidates from whichever have answered.
+  Each page fetch reports failures directly, even while YouTube matching has a full buffer.
+  Reaching the result limit cancels outstanding page fetches.
+
+  `MatchOrder` gives a confirmed version priority over an unconfirmed match for the same video
+  through the next 12 candidates. Three seconds without another completed lookup releases
+  held results so a slow source can't hide them.
 
   In label and artist searches each source's catalog is a `Catalog`, fetched a page at a time
   as the search uses up candidates (many have no YouTube video or duplicate another source's),

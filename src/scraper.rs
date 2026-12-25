@@ -2291,16 +2291,24 @@ async fn with_ipv4_fallback<T, Fut>(
 where
     Fut: std::future::Future<Output = anyhow::Result<T>>,
 {
-    let preferred = prefer_ipv4_until
-        .lock()
-        .unwrap()
-        .is_some_and(|until| Instant::now() < until);
-    if preferred {
-        if let Ok(found) = search(true).await {
-            return Ok(found);
+    let preferred = *prefer_ipv4_until.lock().unwrap();
+    if preferred.is_some_and(|until| Instant::now() < until) {
+        let ipv4_error = match search(true).await {
+            Ok(found) => return Ok(found),
+            Err(error) => error,
+        };
+        // A concurrent lookup may already have renewed the preference.
+        {
+            let mut current = prefer_ipv4_until.lock().unwrap();
+            if *current == preferred {
+                *current = None;
+            }
         }
-        *prefer_ipv4_until.lock().unwrap() = None;
-        return search(false).await;
+        return match search(false).await {
+            // Preserve a refusal in either direction so we don't retry every client.
+            Err(_) if ipv4_error.is::<YtSearchRefused>() => Err(ipv4_error),
+            result => result,
+        };
     }
     match search(false).await {
         Err(refused) if refused.is::<YtSearchRefused>() => match search(true).await {
@@ -3286,7 +3294,8 @@ const CATALOG_EXTRA_PAGES: usize = 10;
 const CATALOG_REFILL_THRESHOLD: usize = MATCH_CONCURRENCY;
 
 /// A page's tracks and the next page, if the catalog may go on.
-type CatalogPageResult = anyhow::Result<(Vec<RawTrack>, Option<CatalogPage>)>;
+type CatalogBatch = (Vec<RawTrack>, Option<CatalogPage>);
+type CatalogPageResult = anyhow::Result<CatalogBatch>;
 
 /// The request for a page of a source's catalog of a label or artist.
 enum CatalogPage {
@@ -3307,9 +3316,8 @@ enum CatalogPage {
         url: String,
         page: usize,
     },
-    /// A page given by a test.
-    #[cfg(test)]
-    Fixture(futures::future::BoxFuture<'static, CatalogPageResult>),
+    /// A first request that may need to resolve a name before fetching tracks.
+    Pending(futures::future::BoxFuture<'static, CatalogPageResult>),
 }
 
 impl CatalogPage {
@@ -3399,8 +3407,7 @@ impl CatalogPage {
                 });
                 (raw(tracks, RawTrack::Tx), next)
             }
-            #[cfg(test)]
-            CatalogPage::Fixture(page) => page.await?,
+            CatalogPage::Pending(page) => page.await?,
         })
     }
 }
@@ -3414,7 +3421,7 @@ struct Catalog {
     source: &'static str,
     tracks: VecDeque<RawTrack>,
     next: Option<CatalogPage>,
-    refill: Option<tokio::task::JoinHandle<CatalogPageResult>>,
+    refill: Option<tokio::task::JoinHandle<CatalogBatch>>,
     /// How many more candidates pages may add.
     candidates_left: usize,
     /// How many more pages may be fetched.
@@ -3430,30 +3437,22 @@ impl Drop for Catalog {
 }
 
 impl Catalog {
-    /// An empty catalog with a budget for `limit` results (see
+    /// A catalog with a pending first request and a budget for `limit` results (see
     /// [`CATALOG_CANDIDATES_PER_RESULT`] and [`CATALOG_EXTRA_PAGES`]).
-    fn new(source: &'static str, limit: usize) -> Self {
-        let candidates = limit.saturating_mul(CATALOG_CANDIDATES_PER_RESULT).max(1);
-        Catalog {
-            source,
-            tracks: VecDeque::new(),
-            next: None,
-            refill: None,
-            candidates_left: candidates,
-            pages_left: candidates.div_ceil(CATALOG_PAGE_SIZE) + CATALOG_EXTRA_PAGES,
-        }
-    }
-
-    /// A catalog whose first page is being fetched by `first`.
     fn start(
         source: &'static str,
         limit: usize,
         first: impl std::future::Future<Output = CatalogPageResult> + Send + 'static,
     ) -> Self {
-        let mut catalog = Catalog::new(source, limit);
-        catalog.pages_left -= 1;
-        catalog.refill = Some(tokio::spawn(first));
-        catalog
+        let candidates = limit.saturating_mul(CATALOG_CANDIDATES_PER_RESULT).max(1);
+        Catalog {
+            source,
+            tracks: VecDeque::new(),
+            next: Some(CatalogPage::Pending(first.boxed())),
+            refill: None,
+            candidates_left: candidates,
+            pages_left: candidates.div_ceil(CATALOG_PAGE_SIZE) + CATALOG_EXTRA_PAGES,
+        }
     }
 
     /// A source's search results, which aren't paged and are all candidates.
@@ -3503,13 +3502,25 @@ impl Catalog {
     }
 
     /// Starts fetching the next page if the catalog is running out of candidates.
-    fn start_refill(&mut self, client: &Arc<Client>) {
+    fn start_refill(&mut self, client: &Arc<Client>, tx: &mpsc::Sender<MsgServer>) {
         if self.refill.is_some() || self.tracks.len() > CATALOG_REFILL_THRESHOLD {
             return;
         }
         if let Some(page) = self.next.take() {
             self.pages_left -= 1;
-            self.refill = Some(tokio::spawn(page.fetch(Arc::clone(client))));
+            let client = Arc::clone(client);
+            let source = self.source;
+            let tx = tx.clone();
+            self.refill = Some(tokio::spawn(async move {
+                // Matching can stop polling the catalog indefinitely with a full buffer.
+                match page.fetch(client).await {
+                    Ok(page) => page,
+                    Err(error) => {
+                        report_catalog_failure(&tx, source, error).await;
+                        (vec![], None)
+                    }
+                }
+            }));
         }
     }
 
@@ -3517,10 +3528,10 @@ impl Catalog {
     /// candidates it has.
     fn finish_refill(
         &mut self,
-        fetched: Result<CatalogPageResult, tokio::task::JoinError>,
+        fetched: Result<CatalogBatch, tokio::task::JoinError>,
     ) -> anyhow::Result<()> {
         self.refill = None;
-        let (tracks, next) = fetched.context("page fetch failed")??;
+        let (tracks, next) = fetched.context("page fetch failed")?;
         self.add_page(tracks, next);
         Ok(())
     }
@@ -3585,7 +3596,7 @@ fn interleave<'a>(
                         report_catalog_failure(tx, catalog.source, e).await;
                     }
                 }
-                catalog.start_refill(client);
+                catalog.start_refill(client, tx);
                 if catalog.is_done() {
                     catalogs.remove(j);
                     if j < i {
@@ -4303,6 +4314,10 @@ impl<'a, T> MatchOrder<'a, T> {
     fn next(&mut self, found: Option<(String, bool, T)>) -> Vec<T> {
         let arrival = self.arrivals;
         self.arrivals += 1;
+        // The final arrival in the hold window can still confirm a held video.
+        if let Some((id, false, _)) = &found {
+            self.held.retain(|(_, held, _)| held != id);
+        }
         let mut ready = vec![];
         while let Some((at, _, _)) = self.held.front() {
             if arrival - at < UNCONFIRMED_HOLD {
@@ -4323,7 +4338,6 @@ impl<'a, T> MatchOrder<'a, T> {
                 self.held.push_back((arrival, id, result));
             }
         } else {
-            self.held.retain(|(_, held, _)| *held != id);
             self.seen.insert(id);
             ready.push(result);
         }
@@ -5274,6 +5288,18 @@ mod remix_match_tests {
     }
 
     #[test]
+    fn last_match_in_hold_window_can_confirm_a_video() {
+        let mut seen = HashSet::new();
+        let mut order = MatchOrder::new(&mut seen);
+        assert!(order.next(Some(("id".into(), true, "extended"))).is_empty());
+        for _ in 1..UNCONFIRMED_HOLD {
+            assert!(order.next(None).is_empty());
+        }
+        assert_eq!(order.next(Some(("id".into(), false, "radio"))), ["radio"]);
+        assert!(order.finish().is_empty());
+    }
+
+    #[test]
     fn never_settles_for_another_remix_or_artist() {
         let raw = RawTrack::Bp(bp_track("Just Like Magic", "Extended Mix"));
         for wrong in [
@@ -5563,7 +5589,7 @@ mod catalog_tests {
     }
 
     fn page(tracks: Vec<RawTrack>, next: Option<CatalogPage>) -> CatalogPage {
-        CatalogPage::Fixture(async move { Ok((tracks, next)) }.boxed())
+        CatalogPage::Pending(async move { Ok((tracks, next)) }.boxed())
     }
 
     /// Pages of `size` tracks without end, counting the pages fetched in `fetched`.
@@ -5573,7 +5599,7 @@ mod catalog_tests {
         tracks: fn(Range<i64>) -> Vec<RawTrack>,
         fetched: Arc<AtomicUsize>,
     ) -> CatalogPage {
-        CatalogPage::Fixture(
+        CatalogPage::Pending(
             async move {
                 fetched.fetch_add(1, Ordering::SeqCst);
                 let next = endless(n + 1, size, tracks, Arc::clone(&fetched));
@@ -5641,9 +5667,9 @@ mod catalog_tests {
     #[tokio::test]
     async fn passes_over_a_source_waiting_for_a_page() {
         let client = client();
-        let stalled = CatalogPage::Fixture(futures::future::pending().boxed());
+        let stalled = CatalogPage::Pending(futures::future::pending().boxed());
         // One source never answers at all, another stalls on its second page.
-        let silent = CatalogPage::Fixture(futures::future::pending().boxed());
+        let silent = CatalogPage::Pending(futures::future::pending().boxed());
         let silent = start(&client, silent, 10);
         let waiting = start(&client, page(vec![], Some(stalled)), 10);
         let ready = Catalog::search(TrackSource::Traxsource, async { Ok(released(0..5)) });
@@ -5661,7 +5687,7 @@ mod catalog_tests {
     #[tokio::test]
     async fn reports_a_failed_source_while_another_is_waiting() {
         let client = client();
-        let silent = CatalogPage::Fixture(futures::future::pending().boxed());
+        let silent = CatalogPage::Pending(futures::future::pending().boxed());
         let silent = start(&client, silent, 10);
         let failing = Catalog::search(TrackSource::Beatport, async { anyhow::bail!("HTTP 500") });
         let (tx, mut rx) = mpsc::channel(10);
@@ -5678,9 +5704,35 @@ mod catalog_tests {
     }
 
     #[tokio::test]
+    async fn reports_failure_even_when_matching_stops_polling_candidates() {
+        let client = client();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let failing = Catalog::search(TrackSource::Beatport, async move {
+            wait.await.unwrap();
+            anyhow::bail!("HTTP 500")
+        });
+        let ready = Catalog::search(TrackSource::Traxsource, async { Ok(released(0..20)) });
+        let (tx, mut rx) = mpsc::channel(10);
+        let mut tracks = std::pin::pin!(interleave(&client, &tx, vec![ready, failing]));
+        for _ in 0..MATCH_CONCURRENCY {
+            assert!(tracks.next().await.is_some());
+        }
+        release.send(()).unwrap();
+        let warning = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(warning, Some(MsgServer::Notification { message, .. })
+            if message.contains("Beatport: HTTP 500"))
+        );
+        while tracks.next().await.is_some() {}
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn keeps_candidates_after_a_failed_page() {
         let client = client();
-        let failing = CatalogPage::Fixture(async { Err(anyhow::anyhow!("HTTP 500")) }.boxed());
+        let failing = CatalogPage::Pending(async { Err(anyhow::anyhow!("HTTP 500")) }.boxed());
         let catalog = start(&client, page(released(0..5), Some(failing)), 10);
         let (tx, mut rx) = mpsc::channel(10);
         let ids: Vec<i64> = interleave(&client, &tx, vec![catalog])
@@ -5751,6 +5803,20 @@ mod youtube_failure_tests {
         .await;
         assert_eq!(result.unwrap(), 1);
         assert!(prefer.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn preferred_ipv4_refusal_survives_a_failed_normal_retry() {
+        let prefer = Mutex::new(Some(Instant::now() + YT_IPV4_TTL));
+        let result: anyhow::Result<()> = with_ipv4_fallback(&prefer, |ipv4| async move {
+            Err(if ipv4 {
+                refused()
+            } else {
+                anyhow::anyhow!("no route")
+            })
+        })
+        .await;
+        assert!(result.unwrap_err().is::<YtSearchRefused>());
     }
 
     #[test]
