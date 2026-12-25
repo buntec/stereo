@@ -10,6 +10,12 @@
   actual playback comes from YouTube. A failing backend is reported to the client as a warning
   rather than silently yielding fewer results.
 
+  YouTube may refuse a network's IPv6 address (403 or 429) while its IPv4 address works, so
+  refused searches are retried over IPv4, which is then preferred for an hour
+  (`with_ipv4_fallback`). Tracks whose YouTube search fails are counted in `MatchFailures` and
+  reported in one warning. After `YT_MAX_FAILURES` in a row the search stops, since no source's
+  tracks can be shown without YouTube.
+
   Label and artist searches, and latest releases, fetch each source's catalog for the name
   instead of searching text: `Credit` and `pick_credit` resolve the name to the source's label
   or artist, preferring an exact name over one with a disambiguator or a label suffix such as
@@ -28,6 +34,11 @@
   Latest releases go through the names separately for each source (`source_new_releases`) and
   match each one's tracks as they come, so a slow source doesn't hold up the others; the
   results grid sorts them by release date, and failures are reported once at the end.
+
+  Text, label and artist searches don't wait for every source: each source's first request is a
+  pending page of its `Catalog`, and `interleave` takes candidates from whichever have answered
+  and reports a failure as it happens. Reaching the result limit aborts sources that haven't
+  answered yet.
 
   In label and artist searches each source's catalog is a `Catalog`, fetched a page at a time
   as the search uses up candidates (many have no YouTube video or duplicate another source's),

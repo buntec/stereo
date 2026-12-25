@@ -1,6 +1,8 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, LazyLock},
+    net::Ipv4Addr,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
@@ -2235,6 +2237,87 @@ fn parse_duration_secs(text: &str) -> Option<u32> {
     Some(secs)
 }
 
+/// How long YouTube searches go straight to IPv4 once that got past a refusal.
+const YT_IPV4_TTL: Duration = Duration::from_secs(3600);
+static YT_PREFER_IPV4_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// YouTube refused a search for the address it came from, as it does with addresses it suspects
+/// of automated queries.
+#[derive(Debug)]
+struct YtSearchRefused(wreq::StatusCode);
+
+impl std::fmt::Display for YtSearchRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "YouTube is refusing searches from your network (HTTP {}), most likely as suspected \
+             automated queries; try again later or from another network",
+            self.0.as_u16()
+        )
+    }
+}
+
+impl std::error::Error for YtSearchRefused {}
+
+/// Sends a YouTube search, over IPv4 only if `ipv4`.
+async fn yt_search_request(
+    client: &Client,
+    body: &serde_json::Value,
+    ipv4: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let mut request = client
+        .post("https://www.youtube.com/youtubei/v1/search")
+        .header("User-Agent", "Mozilla/5.0")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .query(&[("key", "AIzaSyDummyKey")])
+        .json(body);
+    if ipv4 {
+        request = request.local_address(std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+    let resp = request.send().await?;
+    if matches!(resp.status().as_u16(), 403 | 429) {
+        return Err(YtSearchRefused(resp.status()).into());
+    }
+    response_json(resp).await
+}
+
+/// Runs `search` with normal address selection and, if YouTube refuses it, over IPv4: YouTube
+/// often blocks an IPv6 network while the same machine's IPv4 address works. `prefer_ipv4_until`
+/// remembers that it did, so that later searches start there.
+async fn with_ipv4_fallback<T, Fut>(
+    prefer_ipv4_until: &Mutex<Option<Instant>>,
+    search: impl Fn(bool) -> Fut,
+) -> anyhow::Result<T>
+where
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let preferred = prefer_ipv4_until
+        .lock()
+        .unwrap()
+        .is_some_and(|until| Instant::now() < until);
+    if preferred {
+        if let Ok(found) = search(true).await {
+            return Ok(found);
+        }
+        *prefer_ipv4_until.lock().unwrap() = None;
+        return search(false).await;
+    }
+    match search(false).await {
+        Err(refused) if refused.is::<YtSearchRefused>() => match search(true).await {
+            Ok(found) => {
+                tracing::info!("YouTube refused a search, but answers over IPv4");
+                *prefer_ipv4_until.lock().unwrap() = Some(Instant::now() + YT_IPV4_TTL);
+                Ok(found)
+            }
+            Err(e) => {
+                tracing::debug!("YouTube search over IPv4 failed too: {e:#}");
+                Err(refused)
+            }
+        },
+        result => result,
+    }
+}
+
 /// Searches YouTube with each of `YT_CLIENTS` in turn until one finds videos. Finding none is
 /// `Ok` once a client has answered with search results; only when none did (network errors,
 /// error statuses, responses without results) is it an error, the last client's.
@@ -2251,21 +2334,17 @@ pub async fn yt_search_simple(
             "query": query,
         });
 
-        let resp = client
-            .post("https://www.youtube.com/youtubei/v1/search")
-            .header("User-Agent", "Mozilla/5.0")
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .query(&[("key", "AIzaSyDummyKey")])
-            .json(&body)
-            .send()
-            .await;
-
-        let data = match resp {
-            Ok(r) => response_json(r).await,
-            Err(error) => Err(error.into()),
-        };
+        let data = with_ipv4_fallback(&YT_PREFER_IPV4_UNTIL, |ipv4| {
+            yt_search_request(client, &body, ipv4)
+        })
+        .await;
         let data = match data {
             Ok(data) => data,
+            // The address is refused, whatever the client.
+            Err(error) if error.is::<YtSearchRefused>() => {
+                last_error = Some(error);
+                break;
+            }
             Err(error) => {
                 last_error = Some(error.context(format!("{name} client")));
                 continue;
@@ -2958,34 +3037,101 @@ pub(crate) struct YTMatch {
 
 /// Fetches a broad candidate set, then retries with the label only when the cleaner
 /// artist/title query did not yield a confident match. Failing that, settles for a video that
-/// may be another version.
-async fn find_best_match(client: &Client, raw: &RawTrack) -> Option<YTMatch> {
+/// may be another version. Fails if there is no match and a YouTube search failed.
+async fn find_best_match(client: &Client, raw: &RawTrack) -> anyhow::Result<Option<YTMatch>> {
     let confirmed = |video| YTMatch {
         video,
         version_unconfirmed: false,
     };
     let q = raw.yt_query();
-    let mut candidates = yt_search_simple(client, &q, YT_CANDIDATE_LIMIT)
-        .await
-        .unwrap_or_default();
+    let mut error = None;
+    let mut candidates = match yt_search_simple(client, &q, YT_CANDIDATE_LIMIT).await {
+        Ok(candidates) => candidates,
+        Err(e) if e.is::<YtSearchRefused>() => return Err(e),
+        Err(e) => {
+            error = Some(e);
+            vec![]
+        }
+    };
     if let Some(best) = choose_best_match(raw, candidates.clone()) {
-        return Some(confirmed(best));
+        return Ok(Some(confirmed(best)));
     }
 
     if let Some(label) = raw.expected_label() {
         let fallback_q = format!("{q} {label}");
-        let more = yt_search_simple(client, &fallback_q, YT_CANDIDATE_LIMIT)
-            .await
-            .unwrap_or_default();
-        if let Some(best) = choose_best_match(raw, more.clone()) {
-            return Some(confirmed(best));
+        match yt_search_simple(client, &fallback_q, YT_CANDIDATE_LIMIT).await {
+            Ok(more) => {
+                if let Some(best) = choose_best_match(raw, more.clone()) {
+                    return Ok(Some(confirmed(best)));
+                }
+                candidates.extend(more);
+            }
+            Err(e) => error = Some(e),
         }
-        candidates.extend(more);
     }
-    choose_match_in_another_version(raw, candidates).map(|video| YTMatch {
-        video,
-        version_unconfirmed: true,
-    })
+    match (choose_match_in_another_version(raw, candidates), error) {
+        (Some(video), _) => Ok(Some(YTMatch {
+            video,
+            version_unconfirmed: true,
+        })),
+        (None, Some(e)) => Err(e),
+        (None, None) => Ok(None),
+    }
+}
+
+/// How many YouTube searches in a row may fail before a search gives up on the rest: without
+/// YouTube no source's tracks can be shown, and each may take a while to fail.
+const YT_MAX_FAILURES: usize = MATCH_CONCURRENCY;
+
+/// The tracks of a search left out because their YouTube search failed, reported once at its end.
+#[derive(Default)]
+struct MatchFailures {
+    count: usize,
+    in_a_row: usize,
+    last: Option<anyhow::Error>,
+}
+
+impl MatchFailures {
+    /// Unwraps a track's match, recording a failure.
+    fn take<T>(&mut self, result: anyhow::Result<Option<T>>) -> Option<T> {
+        match result {
+            Ok(found) => {
+                self.in_a_row = 0;
+                found
+            }
+            Err(e) => {
+                tracing::warn!("YouTube match failed: {e:#}");
+                self.count += 1;
+                self.in_a_row += 1;
+                self.last = Some(e);
+                None
+            }
+        }
+    }
+
+    fn give_up(&self) -> bool {
+        self.in_a_row >= YT_MAX_FAILURES
+    }
+
+    fn message(&self) -> Option<String> {
+        let error = self.last.as_ref()?;
+        let tracks = if self.count == 1 { "track" } else { "tracks" };
+        let stopped = if self.give_up() {
+            ", so the search was stopped"
+        } else {
+            ""
+        };
+        Some(format!(
+            "YouTube: couldn't look up {} {tracks} found by the search sources{stopped} ({error:#})",
+            self.count
+        ))
+    }
+
+    async fn report(&self, tx: &mpsc::Sender<MsgServer>) {
+        if let Some(message) = self.message() {
+            report_source_failures(tx, &[message]).await;
+        }
+    }
 }
 
 /// Scores how well a raw track matches a title/artists/mix triple, higher is better. Used by
@@ -3262,8 +3408,8 @@ impl CatalogPage {
 /// One source's candidates for a search. A label's or artist's catalog is fetched a page at a
 /// time, as the search uses up the candidates it has: tracks without a YouTube video and
 /// tracks other sources found too don't become results, so a fixed number of candidates can
-/// fall short of the limit. Later pages are fetched in a task of their own (see
-/// [`interleave`]), which is aborted with the catalog.
+/// fall short of the limit. Every page, the first included, is fetched in a task of its own
+/// (see [`interleave`]), which is aborted with the catalog.
 struct Catalog {
     source: &'static str,
     tracks: VecDeque<RawTrack>,
@@ -3298,42 +3444,46 @@ impl Catalog {
         }
     }
 
-    /// A source's search results, which aren't paged.
-    fn fixed(source: TrackSource, tracks: Vec<RawTrack>) -> Self {
-        let mut catalog = Catalog::new(source_name(source), tracks.len());
-        catalog.add_page(tracks, None);
+    /// A catalog whose first page is being fetched by `first`.
+    fn start(
+        source: &'static str,
+        limit: usize,
+        first: impl std::future::Future<Output = CatalogPageResult> + Send + 'static,
+    ) -> Self {
+        let mut catalog = Catalog::new(source, limit);
+        catalog.pages_left -= 1;
+        catalog.refill = Some(tokio::spawn(first));
         catalog
     }
 
+    /// A source's search results, which aren't paged and are all candidates.
+    fn search(
+        source: TrackSource,
+        results: impl std::future::Future<Output = anyhow::Result<Vec<RawTrack>>> + Send + 'static,
+    ) -> Self {
+        Catalog::start(source_name(source), usize::MAX, async move {
+            Ok((results.await?, None))
+        })
+    }
+
     /// `source`'s catalog of the label or artist `name`, with a budget for `limit` results.
-    async fn open(
+    fn open(
         client: &Arc<Client>,
         source: TrackSource,
         credit: Credit,
         name: &str,
         known_bp_tracks: &KnownBpTracks,
         limit: usize,
-    ) -> anyhow::Result<Self> {
-        let first = CatalogPage::first(client, source, credit, name, known_bp_tracks).await?;
-        Catalog::start(client, source_name(source), first, limit).await
-    }
-
-    /// A catalog starting at `first`, which is fetched before the search begins, along with
-    /// the other sources' first pages, so that a source that fails outright is reported up
-    /// front.
-    async fn start(
-        client: &Arc<Client>,
-        source: &'static str,
-        first: Option<CatalogPage>,
-        limit: usize,
-    ) -> anyhow::Result<Self> {
-        let mut catalog = Catalog::new(source, limit);
-        if let Some(page) = first {
-            catalog.pages_left -= 1;
-            let (tracks, next) = page.fetch(Arc::clone(client)).await?;
-            catalog.add_page(tracks, next);
-        }
-        Ok(catalog)
+    ) -> Self {
+        let client = Arc::clone(client);
+        let name = name.to_string();
+        let known_bp_tracks = known_bp_tracks.clone();
+        Catalog::start(source_name(source), limit, async move {
+            match CatalogPage::first(&client, source, credit, &name, &known_bp_tracks).await? {
+                Some(page) => page.fetch(client).await,
+                None => Ok((vec![], None)),
+            }
+        })
     }
 
     /// Adds a page's candidates, within the budget. Tracks released later than tomorrow are
@@ -3392,50 +3542,32 @@ fn source_name(source: TrackSource) -> &'static str {
     }
 }
 
-/// Opens the catalogs of the label or artist `name` on the selected `sources` that can list one,
-/// concurrently. Sources that fail are recorded in `failures` and left out.
-async fn open_catalogs(
+/// The catalogs of the label or artist `name` on the selected `sources` that can list one.
+fn open_catalogs(
     client: &Arc<Client>,
     credit: Credit,
     name: &str,
     sources: &[TrackSource],
     known_bp_tracks: &KnownBpTracks,
     limit: usize,
-    failures: &mut Vec<String>,
 ) -> Vec<Catalog> {
-    let opened = join_all(
-        CATALOG_SOURCES
-            .iter()
-            .filter(|source| sources.contains(source))
-            .map(|&source| async move {
-                let catalog = Catalog::open(client, source, credit, name, known_bp_tracks, limit);
-                (source, catalog.await)
-            }),
-    )
-    .await;
-    opened
-        .into_iter()
-        .filter_map(|(source, result)| {
-            result
-                .inspect_err(|e| {
-                    let source = source_name(source);
-                    tracing::warn!("{source} {} search failed: {e}", credit.noun());
-                    failures.push(format!("{source}: {e}"));
-                })
-                .ok()
-        })
+    CATALOG_SOURCES
+        .iter()
+        .filter(|source| sources.contains(source))
+        .map(|&source| Catalog::open(client, source, credit, name, known_bp_tracks, limit))
         .collect()
 }
 
 async fn report_catalog_failure(tx: &mpsc::Sender<MsgServer>, source: &str, e: anyhow::Error) {
-    tracing::warn!("{source} catalog page failed: {e:#}");
+    tracing::warn!("{source} search failed: {e:#}");
     report_source_failures(tx, &[format!("{source}: {e:#}")]).await;
 }
 
 /// The candidates of `catalogs`, taking one from each in turn so that every source is
-/// represented whatever the limit. Sources waiting for their next page are passed over while
-/// others have candidates, so a slow page holds up the search only once every source is
-/// waiting. A source whose later page fails is reported and ends with the candidates it has.
+/// represented whatever the limit. Sources waiting for a page, their first included, are passed
+/// over while others have candidates, so a slow source holds up the search only once every
+/// source is waiting. A source whose page fails is reported right away and ends with the
+/// candidates it has.
 fn interleave<'a>(
     client: &'a Arc<Client>,
     tx: &'a mpsc::Sender<MsgServer>,
@@ -3491,20 +3623,6 @@ fn interleave<'a>(
 /// Wraps one backend's results for a [`Catalog`].
 fn raw<T>(tracks: Vec<T>, wrap: fn(T) -> RawTrack) -> Vec<RawTrack> {
     tracks.into_iter().map(wrap).collect()
-}
-
-/// Unwraps one backend's results, recording a failure instead of silently returning nothing.
-fn source_results<T>(
-    result: anyhow::Result<Vec<T>>,
-    source: &str,
-    what: &str,
-    failures: &mut Vec<String>,
-) -> Vec<T> {
-    result.unwrap_or_else(|e| {
-        tracing::warn!("{source} {what} failed: {e}");
-        failures.push(format!("{source}: {e}"));
-        vec![]
-    })
 }
 
 /// True if `candidate` names the same artist (or label) as `wanted`, ignoring case and
@@ -3698,15 +3816,17 @@ async fn stream_raw_tracks(
 async fn resolve_shazam_track(
     client: Arc<Client>,
     candidate: ShazamTrack,
-) -> Option<(Track, bool)> {
+) -> anyhow::Result<Option<(Track, bool)>> {
     let raw = RawTrack::Sz(candidate);
-    let found = find_best_match(&client, &raw).await?;
+    let Some(found) = find_best_match(&client, &raw).await? else {
+        return Ok(None);
+    };
     let base = raw.into_track(found.video.id);
     let track = match fixup_track(client, base.clone()).await {
         Ok(Some(track)) => track,
         Ok(None) | Err(_) => base,
     };
-    Some((track, found.version_unconfirmed))
+    Ok(Some((track, found.version_unconfirmed)))
 }
 
 /// Fetches Shazam recommendations, resolves each to a playable YouTube video, and enriches the
@@ -3724,9 +3844,13 @@ pub async fn search_shazam_similar(
             .map(|candidate| resolve_shazam_track(Arc::clone(&client), candidate))
             .buffer_unordered(4);
         let mut count = 0;
+        let mut failures = MatchFailures::default();
 
         while let Some(result) = resolved.next().await {
-            let Some((track, version_unconfirmed)) = result else {
+            let Some((track, version_unconfirmed)) = failures.take(result) else {
+                if failures.give_up() {
+                    break;
+                }
                 continue;
             };
             if tx
@@ -3747,9 +3871,77 @@ pub async fn search_shazam_similar(
                 break;
             }
         }
+        failures.report(&tx).await;
         Ok(())
     })
     .await;
+}
+
+/// The sources a text search can ask, in the order their results take turns.
+const SEARCH_SOURCES: &[TrackSource] = &[
+    TrackSource::Beatport,
+    TrackSource::Soundcloud,
+    TrackSource::Volumo,
+    TrackSource::Traxsource,
+    TrackSource::Spotify,
+    TrackSource::AppleMusic,
+];
+
+/// `source`'s results for a text search.
+async fn search_source(
+    client: Arc<Client>,
+    source: TrackSource,
+    query: String,
+    limit: usize,
+) -> anyhow::Result<Vec<RawTrack>> {
+    let (client, query) = (client.as_ref(), query.as_str());
+    Ok(match source {
+        TrackSource::Beatport => raw(bp_search_tracks(client, query).await?, RawTrack::Bp),
+        TrackSource::Soundcloud => raw(sc_search_tracks(client, query, limit).await?, RawTrack::Sc),
+        TrackSource::Volumo => raw(vl_search_tracks(client, query, limit).await?, RawTrack::Vl),
+        TrackSource::Traxsource => raw(tx_search_tracks(client, query).await?, RawTrack::Tx),
+        TrackSource::Spotify => raw(
+            spotify::search_tracks(client, query, limit).await?,
+            RawTrack::Sp,
+        ),
+        TrackSource::AppleMusic => raw(
+            apple_music::search_tracks(client, query, apple_music::SearchField::Any, limit).await?,
+            RawTrack::Am,
+        ),
+        TrackSource::Shazam => vec![],
+    })
+}
+
+/// Spotify's tracks by the artist `name`. Its search has no artist-catalog endpoint, so its text
+/// search results are checked for the artist.
+async fn sp_artist_search(
+    client: Arc<Client>,
+    name: String,
+    limit: usize,
+) -> anyhow::Result<Vec<RawTrack>> {
+    let mut tracks = spotify::search_tracks(&client, &name, limit).await?;
+    tracks.retain(|t| credits_artist(&t.artists, &t.track_name, "", &name));
+    Ok(raw(tracks, RawTrack::Sp))
+}
+
+/// Apple Music's tracks by the artist `name`. It can search artist names only, though by text,
+/// so its results are still checked for the artist.
+async fn am_artist_search(
+    client: Arc<Client>,
+    name: String,
+    limit: usize,
+) -> anyhow::Result<Vec<RawTrack>> {
+    let field = apple_music::SearchField::Artist;
+    let mut tracks = apple_music::search_tracks(&client, &name, field, limit).await?;
+    // Apple joins its artists into one credit, whose separators also occur within names
+    // ("Earth, Wind & Fire"), so it is matched as written too.
+    tracks.retain_mut(|t| {
+        t.regroup_artist(|credited| is_same_name(credited, &name)) || {
+            let mix_name = t.mix_name.as_deref().unwrap_or_default();
+            credits_artist(&t.artists, &t.track_name, mix_name, &name)
+        }
+    });
+    Ok(raw(tracks, RawTrack::Am))
 }
 
 pub async fn search_fuzzy(
@@ -3761,79 +3953,15 @@ pub async fn search_fuzzy(
     sources: Vec<TrackSource>,
 ) {
     run_search(&tx, query_id, "search_fuzzy", || async {
-        let (bp_res, sc_res, vl_res, tx_res, sp_res, am_res) = tokio::join!(
-            async {
-                if sources.contains(&TrackSource::Beatport) {
-                    bp_search_tracks(&client, &query).await
-                } else {
-                    Ok(vec![])
-                }
-            },
-            async {
-                if sources.contains(&TrackSource::Soundcloud) {
-                    sc_search_tracks(&client, &query, limit).await
-                } else {
-                    Ok(vec![])
-                }
-            },
-            async {
-                if sources.contains(&TrackSource::Volumo) {
-                    vl_search_tracks(&client, &query, limit).await
-                } else {
-                    Ok(vec![])
-                }
-            },
-            async {
-                if sources.contains(&TrackSource::Traxsource) {
-                    tx_search_tracks(&client, &query).await
-                } else {
-                    Ok(vec![])
-                }
-            },
-            async {
-                if sources.contains(&TrackSource::Spotify) {
-                    spotify::search_tracks(&client, &query, limit).await
-                } else {
-                    Ok(vec![])
-                }
-            },
-            async {
-                if sources.contains(&TrackSource::AppleMusic) {
-                    apple_music::search_tracks(
-                        &client,
-                        &query,
-                        apple_music::SearchField::Any,
-                        limit,
-                    )
-                    .await
-                } else {
-                    Ok(vec![])
-                }
-            },
-        );
-        let mut failures = Vec::new();
-        let bp_tracks = source_results(bp_res, "Beatport", "track search", &mut failures);
-        let sc_tracks = source_results(sc_res, "SoundCloud", "track search", &mut failures);
-        let vl_tracks = source_results(vl_res, "Volumo", "track search", &mut failures);
-        let tx_tracks = source_results(tx_res, "Traxsource", "track search", &mut failures);
-        let sp_tracks = source_results(sp_res, "Spotify", "track search", &mut failures);
-        let am_tracks = source_results(am_res, "Apple Music", "track search", &mut failures);
-        report_source_failures(&tx, &failures).await;
-        stream_raw_tracks(
-            &client,
-            &tx,
-            query_id,
-            limit,
-            vec![
-                Catalog::fixed(TrackSource::Beatport, raw(bp_tracks, RawTrack::Bp)),
-                Catalog::fixed(TrackSource::Soundcloud, raw(sc_tracks, RawTrack::Sc)),
-                Catalog::fixed(TrackSource::Volumo, raw(vl_tracks, RawTrack::Vl)),
-                Catalog::fixed(TrackSource::Traxsource, raw(tx_tracks, RawTrack::Tx)),
-                Catalog::fixed(TrackSource::Spotify, raw(sp_tracks, RawTrack::Sp)),
-                Catalog::fixed(TrackSource::AppleMusic, raw(am_tracks, RawTrack::Am)),
-            ],
-        )
-        .await;
+        let catalogs = SEARCH_SOURCES
+            .iter()
+            .filter(|source| sources.contains(source))
+            .map(|&source| {
+                let results = search_source(Arc::clone(&client), source, query.clone(), limit);
+                Catalog::search(source, results)
+            })
+            .collect();
+        stream_raw_tracks(&client, &tx, query_id, limit, catalogs).await;
         Ok(())
     })
     .await;
@@ -3852,7 +3980,6 @@ pub async fn search_by_label(
         if !check_catalog_sources(&tx, &sources, "search by label").await {
             return Ok(());
         }
-        let mut failures = Vec::new();
         // Spotify and Apple Music aren't asked: their searches don't find tracks by label and
         // their results don't name one, so a text search would find only unrelated tracks.
         let catalogs = open_catalogs(
@@ -3862,10 +3989,7 @@ pub async fn search_by_label(
             &sources,
             &known_bp_tracks,
             limit,
-            &mut failures,
-        )
-        .await;
-        report_source_failures(&tx, &failures).await;
+        );
         stream_raw_tracks(&client, &tx, query_id, limit, catalogs).await;
         Ok(())
     })
@@ -3882,63 +4006,22 @@ pub async fn search_by_artist(
     known_bp_tracks: KnownBpTracks,
 ) {
     run_search(&tx, query_id, "search_by_artist", || async {
-        let mut failures = Vec::new();
-        let (catalogs, sp_res, am_res) = tokio::join!(
-            open_catalogs(
-                &client,
-                Credit::Artist,
-                &artist_name,
-                &sources,
-                &known_bp_tracks,
-                limit,
-                &mut failures,
-            ),
-            async {
-                // Spotify's search has no artist-catalog endpoint, so its text search results
-                // are checked for the artist below.
-                if sources.contains(&TrackSource::Spotify) {
-                    spotify::search_tracks(&client, &artist_name, limit).await
-                } else {
-                    Ok(vec![])
-                }
-            },
-            async {
-                // Apple Music can search artist names only, though by text, so its results are
-                // still checked for the artist below.
-                if sources.contains(&TrackSource::AppleMusic) {
-                    apple_music::search_tracks(
-                        &client,
-                        &artist_name,
-                        apple_music::SearchField::Artist,
-                        limit,
-                    )
-                    .await
-                } else {
-                    Ok(vec![])
-                }
-            },
+        let mut catalogs = open_catalogs(
+            &client,
+            Credit::Artist,
+            &artist_name,
+            &sources,
+            &known_bp_tracks,
+            limit,
         );
-        let mut sp_tracks = source_results(sp_res, "Spotify", "artist search", &mut failures);
-        let mut am_tracks = source_results(am_res, "Apple Music", "artist search", &mut failures);
-        report_source_failures(&tx, &failures).await;
-        sp_tracks.retain(|t| credits_artist(&t.artists, &t.track_name, "", &artist_name));
-        // Apple joins its artists into one credit, whose separators also occur within names
-        // ("Earth, Wind & Fire"), so it is matched as written too.
-        am_tracks.retain_mut(|t| {
-            t.regroup_artist(|name| is_same_name(name, &artist_name)) || {
-                let mix_name = t.mix_name.as_deref().unwrap_or_default();
-                credits_artist(&t.artists, &t.track_name, mix_name, &artist_name)
-            }
-        });
-        let mut catalogs = catalogs;
-        catalogs.push(Catalog::fixed(
-            TrackSource::Spotify,
-            raw(sp_tracks, RawTrack::Sp),
-        ));
-        catalogs.push(Catalog::fixed(
-            TrackSource::AppleMusic,
-            raw(am_tracks, RawTrack::Am),
-        ));
+        if sources.contains(&TrackSource::Spotify) {
+            let results = sp_artist_search(Arc::clone(&client), artist_name.clone(), limit);
+            catalogs.push(Catalog::search(TrackSource::Spotify, results));
+        }
+        if sources.contains(&TrackSource::AppleMusic) {
+            let results = am_artist_search(Arc::clone(&client), artist_name.clone(), limit);
+            catalogs.push(Catalog::search(TrackSource::AppleMusic, results));
+        }
         stream_raw_tracks(&client, &tx, query_id, limit, catalogs).await;
         Ok(())
     })
@@ -4138,13 +4221,28 @@ async fn stream_matched_tracks(
     let mut matches = std::pin::pin!(matches);
 
     let mut order = MatchOrder::new(seen);
+    let mut failures = MatchFailures::default();
     let mut count = 0;
     let mut send = async |result| {
         count += 1;
         tx.send(result).await.is_ok() && count < limit
     };
-    while let Some((raw, chart_position, vid)) = matches.next().await {
-        let ready = order.next(vid.map(|found| {
+    loop {
+        let next = tokio::time::timeout(UNCONFIRMED_WAIT, matches.next()).await;
+        let Ok(next) = next else {
+            // Don't hide held results for as long as a slow source takes.
+            for result in order.finish() {
+                if !send(result).await {
+                    failures.report(tx).await;
+                    return;
+                }
+            }
+            continue;
+        };
+        let Some((raw, chart_position, vid)) = next else {
+            break;
+        };
+        let ready = order.next(failures.take(vid).map(|found| {
             let source = raw.source();
             let id = found.video.id.clone();
             let result = MsgServer::SearchResult {
@@ -4158,19 +4256,26 @@ async fn stream_matched_tracks(
         }));
         for result in ready {
             if !send(result).await {
+                failures.report(tx).await;
                 return;
             }
+        }
+        if failures.give_up() {
+            break;
         }
     }
     for result in order.finish() {
         if !send(result).await {
-            return;
+            break;
         }
     }
+    failures.report(tx).await;
 }
 
 /// How many more raw tracks' matches a result of an unconfirmed version waits for.
 const UNCONFIRMED_HOLD: usize = MATCH_CONCURRENCY;
+/// How long results of an unconfirmed version are held while no further match comes.
+const UNCONFIRMED_WAIT: Duration = Duration::from_secs(3);
 
 /// The order in which matches are sent: as they come, except that a result whose version is
 /// unconfirmed waits for the next `UNCONFIRMED_HOLD` matches, so that one of them confirmed to
@@ -4225,7 +4330,7 @@ impl<'a, T> MatchOrder<'a, T> {
         ready
     }
 
-    /// The held results, once there are no more matches.
+    /// The held results, once there are no more matches or none has come for a while.
     fn finish(&mut self) -> Vec<T> {
         self.held
             .drain(..)
@@ -5233,7 +5338,11 @@ mod remix_match_tests {
         let client = create_client().unwrap();
 
         let original = RawTrack::Bp(bp_track("Just Like Magic", "Original Mix"));
-        let original_match = find_best_match(&client, &original).await.unwrap().video;
+        let original_match = find_best_match(&client, &original)
+            .await
+            .unwrap()
+            .unwrap()
+            .video;
         assert!(
             extract_mix_tag(&original_match.title).is_none(),
             "expected the plain original, got {:?}",
@@ -5241,7 +5350,11 @@ mod remix_match_tests {
         );
 
         let luciano = RawTrack::Bp(bp_track("Just Like Magic", "Luciano Remix"));
-        let luciano_match = find_best_match(&client, &luciano).await.unwrap().video;
+        let luciano_match = find_best_match(&client, &luciano)
+            .await
+            .unwrap()
+            .unwrap()
+            .video;
         assert!(
             luciano_match.title.to_lowercase().contains("luciano"),
             "expected the Luciano remix, got {:?}",
@@ -5249,7 +5362,11 @@ mod remix_match_tests {
         );
 
         let roman = RawTrack::Bp(bp_track("Just Like Magic", "Roman Flügel Extended Remix"));
-        let roman_match = find_best_match(&client, &roman).await.unwrap().video;
+        let roman_match = find_best_match(&client, &roman)
+            .await
+            .unwrap()
+            .unwrap()
+            .video;
         assert!(
             roman_match.title.to_lowercase().contains("flügel"),
             "expected a Roman Flügel remix, got {:?}",
@@ -5470,10 +5587,8 @@ mod catalog_tests {
         Arc::new(create_client().unwrap())
     }
 
-    async fn start(client: &Arc<Client>, first: CatalogPage, limit: usize) -> Catalog {
-        Catalog::start(client, "Traxsource", Some(first), limit)
-            .await
-            .unwrap()
+    fn start(client: &Arc<Client>, first: CatalogPage, limit: usize) -> Catalog {
+        Catalog::start("Traxsource", limit, first.fetch(Arc::clone(client)))
     }
 
     fn id(track: RawTrack) -> i64 {
@@ -5492,7 +5607,7 @@ mod catalog_tests {
     async fn pages_past_pre_orders() {
         let client = client();
         let second = page(released(100..130), None);
-        let catalog = start(&client, page(pre_orders(0..100), Some(second)), 10).await;
+        let catalog = start(&client, page(pre_orders(0..100), Some(second)), 10);
         assert_eq!(
             collect(&client, vec![catalog]).await,
             (100..130).collect::<Vec<_>>()
@@ -5503,7 +5618,7 @@ mod catalog_tests {
     async fn stops_at_candidate_budget() {
         let client = client();
         let fetched = Arc::new(AtomicUsize::new(0));
-        let catalog = start(&client, endless(0, 20, released, fetched), 10).await;
+        let catalog = start(&client, endless(0, 20, released, fetched), 10);
         assert_eq!(
             collect(&client, vec![catalog]).await,
             (0..30).collect::<Vec<_>>()
@@ -5518,8 +5633,7 @@ mod catalog_tests {
             &client,
             endless(0, 100, pre_orders, Arc::clone(&fetched)),
             10,
-        )
-        .await;
+        );
         assert!(collect(&client, vec![catalog]).await.is_empty());
         assert_eq!(fetched.load(Ordering::SeqCst), 1 + CATALOG_EXTRA_PAGES);
     }
@@ -5528,10 +5642,13 @@ mod catalog_tests {
     async fn passes_over_a_source_waiting_for_a_page() {
         let client = client();
         let stalled = CatalogPage::Fixture(futures::future::pending().boxed());
-        let waiting = start(&client, page(vec![], Some(stalled)), 10).await;
-        let ready = Catalog::fixed(TrackSource::Traxsource, released(0..5));
+        // One source never answers at all, another stalls on its second page.
+        let silent = CatalogPage::Fixture(futures::future::pending().boxed());
+        let silent = start(&client, silent, 10);
+        let waiting = start(&client, page(vec![], Some(stalled)), 10);
+        let ready = Catalog::search(TrackSource::Traxsource, async { Ok(released(0..5)) });
         let (tx, _rx) = mpsc::channel(10);
-        let tracks = interleave(&client, &tx, vec![waiting, ready])
+        let tracks = interleave(&client, &tx, vec![silent, waiting, ready])
             .map(id)
             .take(5);
         let ids: Vec<i64> =
@@ -5542,10 +5659,29 @@ mod catalog_tests {
     }
 
     #[tokio::test]
+    async fn reports_a_failed_source_while_another_is_waiting() {
+        let client = client();
+        let silent = CatalogPage::Fixture(futures::future::pending().boxed());
+        let silent = start(&client, silent, 10);
+        let failing = Catalog::search(TrackSource::Beatport, async { anyhow::bail!("HTTP 500") });
+        let (tx, mut rx) = mpsc::channel(10);
+        let mut tracks = std::pin::pin!(interleave(&client, &tx, vec![silent, failing]));
+        let message = tokio::select! {
+            _ = tracks.next() => panic!("no source has tracks"),
+            message = rx.recv() => message,
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("failure not reported"),
+        };
+        assert!(matches!(
+            message,
+            Some(MsgServer::Notification { message, .. }) if message.contains("Beatport: HTTP 500")
+        ));
+    }
+
+    #[tokio::test]
     async fn keeps_candidates_after_a_failed_page() {
         let client = client();
         let failing = CatalogPage::Fixture(async { Err(anyhow::anyhow!("HTTP 500")) }.boxed());
-        let catalog = start(&client, page(released(0..5), Some(failing)), 10).await;
+        let catalog = start(&client, page(released(0..5), Some(failing)), 10);
         let (tx, mut rx) = mpsc::channel(10);
         let ids: Vec<i64> = interleave(&client, &tx, vec![catalog])
             .map(id)
@@ -5556,5 +5692,81 @@ mod catalog_tests {
             rx.try_recv(),
             Ok(MsgServer::Notification { message, .. }) if message.contains("HTTP 500")
         ));
+    }
+}
+
+#[cfg(test)]
+mod youtube_failure_tests {
+    use super::*;
+
+    fn refused() -> anyhow::Error {
+        YtSearchRefused(wreq::StatusCode::FORBIDDEN).into()
+    }
+
+    #[tokio::test]
+    async fn refused_searches_move_to_ipv4() {
+        let prefer = Mutex::new(None);
+        let tried = Mutex::new(vec![]);
+        let search = |ipv4: bool| {
+            tried.lock().unwrap().push(ipv4);
+            async move {
+                if ipv4 {
+                    Ok(1)
+                } else {
+                    Err(refused())
+                }
+            }
+        };
+        assert_eq!(with_ipv4_fallback(&prefer, search).await.unwrap(), 1);
+        // The next search starts there.
+        assert_eq!(with_ipv4_fallback(&prefer, search).await.unwrap(), 1);
+        assert_eq!(*tried.lock().unwrap(), [false, true, true]);
+    }
+
+    #[tokio::test]
+    async fn keeps_the_refusal_when_ipv4_fails_too() {
+        let prefer = Mutex::new(None);
+        let result: anyhow::Result<()> = with_ipv4_fallback(&prefer, |ipv4| async move {
+            Err(if ipv4 {
+                anyhow::anyhow!("no route")
+            } else {
+                refused()
+            })
+        })
+        .await;
+        assert!(result.unwrap_err().is::<YtSearchRefused>());
+        assert!(prefer.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn returns_to_normal_when_preferred_ipv4_fails() {
+        let prefer = Mutex::new(Some(Instant::now() + YT_IPV4_TTL));
+        let result = with_ipv4_fallback(&prefer, |ipv4| async move {
+            if ipv4 {
+                Err(refused())
+            } else {
+                Ok(1)
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), 1);
+        assert!(prefer.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn gives_up_only_after_failures_in_a_row() {
+        let mut failures = MatchFailures::default();
+        assert!(failures.message().is_none());
+        for _ in 1..YT_MAX_FAILURES {
+            failures.take::<()>(Err(refused()));
+        }
+        assert_eq!(failures.take(Ok(Some(1))), Some(1));
+        failures.take::<()>(Err(refused()));
+        assert!(!failures.give_up());
+        for _ in 1..YT_MAX_FAILURES {
+            failures.take::<()>(Err(refused()));
+        }
+        assert!(failures.give_up());
+        assert!(failures.message().unwrap().contains("HTTP 403"));
     }
 }
