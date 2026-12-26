@@ -3651,6 +3651,7 @@ pub async fn fixup_track(client: Arc<Client>, track: Track) -> anyhow::Result<Op
 /// A high overall score alone can hide a missing remix credit or a different
 /// song by the same artist. Require agreement on each field for automatic imports.
 fn same_recording(track: &Track, raw: &RawTrack) -> bool {
+    use crate::similar::words;
     use crate::utils::{normalize_for_match, strip_artist_disambiguators, strip_feat};
     let artists = |names: &[String]| {
         let credits = names
@@ -3664,10 +3665,9 @@ fn same_recording(track: &Track, raw: &RawTrack) -> bool {
     // remix in the catalog title even when the mix field says "Original".
     bracketed_mix_tags(&track.title.to_lowercase())
         == bracketed_mix_tags(&raw.expected_title().to_lowercase())
-        && normalize_for_match(&strip_feat(&track.title))
-            == normalize_for_match(&strip_feat(raw.expected_title()))
+        && words(&strip_feat(&track.title)) == words(&strip_feat(raw.expected_title()))
         && artists(&track.artists) == artists(raw.expected_artists())
-        && mix.map(normalize_for_match) == raw.expected_mix().as_deref().map(normalize_for_match)
+        && mix.map(words) == raw.expected_mix().as_deref().map(words)
 }
 
 async fn find_fixup(
@@ -6195,6 +6195,27 @@ mod remix_match_tests {
         let track = youtube_track(&video_from("Artist - Track | [Luna Edit] | Label", "Label"));
         assert_eq!(track.title, "Track");
         assert_eq!(track.mix_name.as_deref(), Some("Luna Edit"));
+    }
+
+    #[test]
+    fn video_import_compares_titles_in_order() {
+        let track = youtube_track(&video_from("Aquarius Heaven - Love Me", "Label"));
+        assert!(!same_recording(
+            &track,
+            &RawTrack::Bp(bp_track("Me Love", "Original Mix"))
+        ));
+        assert!(same_recording(
+            &track,
+            &RawTrack::Bp(bp_track("Love Me!", "Original Mix"))
+        ));
+        let remix = youtube_track(&video_from(
+            "Aquarius Heaven - Love Me (Blue Moon Remix)",
+            "Label",
+        ));
+        assert!(!same_recording(
+            &remix,
+            &RawTrack::Bp(bp_track("Love Me", "Moon Blue Remix"))
+        ));
     }
 
     #[test]

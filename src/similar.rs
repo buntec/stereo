@@ -75,7 +75,7 @@ static ARTIST_SEP_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Lowercase words without punctuation, in their order.
-fn words(s: &str) -> String {
+pub(crate) fn words(s: &str) -> String {
     s.to_lowercase()
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { ' ' })
