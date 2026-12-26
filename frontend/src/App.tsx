@@ -153,7 +153,8 @@ import { useTrackSelection } from "./TrackSelection.ts";
 import PlaylistMenu from "./PlaylistMenu.tsx";
 import SavePlaylistDialog from "./SavePlaylistDialog.tsx";
 import PlaylistsDialog from "./PlaylistsDialog.tsx";
-import { hasExportError, sameView } from "./playlists.ts";
+import { TRACKS_DEFAULT_SORT } from "./trackColumns.ts";
+import { describeView, hasExportError, sameView } from "./playlists.ts";
 import { currentWsToken, forgetWsToken, rememberWsToken } from "./wsToken.ts";
 
 const wsUrl = `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`;
@@ -1170,12 +1171,6 @@ const saveGridState = (state: GridState) => {
   }
 };
 
-// The columns' `initialSort` (in `TracksGrid`), for when the grid isn't mounted: a saved
-// state without a sort means none.
-const TRACKS_DEFAULT_SORT: { colId: string; sort: "asc" | "desc" }[] = [
-  { colId: "release_date", sort: "desc" },
-];
-
 // The sort the columns start with (their `initialSort`).
 const defaultSortModel = (api: GridApi<ITrack>) =>
   (api.getColumns() ?? []).flatMap((column) => {
@@ -1281,7 +1276,9 @@ function App() {
   const gridState = useRef(initialGridState);
   const currentGridState = useCallback(() => gridState.current, []);
   const [gridView, setGridView] = useState<GridView>(() =>
-    gridViewOf(initialGridState),
+    gridViewOf(
+      initialGridState ?? { sort: { sortModel: TRACKS_DEFAULT_SORT } },
+    ),
   );
   const [isGridDefaultView, setIsGridDefaultView] = useState(true);
 
@@ -2782,6 +2779,24 @@ function App() {
     }),
     [settings.collectionPath, gridView],
   );
+  const viewSummary = useMemo(
+    () => describeView(currentView, "toolbar"),
+    [currentView],
+  );
+  // Astryx's toolbar includes CSS-hidden tab stops in arrow navigation.
+  // Unmount the trigger when there isn't room for a readable summary.
+  const [summaryFits, setSummaryFits] = useState(false);
+  const measureSummary = useCallback((slot: HTMLElement | null) => {
+    if (!slot) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const rem = parseFloat(
+        getComputedStyle(document.documentElement).fontSize,
+      );
+      setSummaryFits(entry.contentRect.width >= 8 * rem);
+    });
+    observer.observe(slot);
+    return () => observer.disconnect();
+  }, []);
   const isPlaylistModified =
     !!activePlaylist && !sameView(activePlaylist, currentView);
   const hasPlaylistSyncErrors = playlists.some((p) =>
@@ -3797,15 +3812,50 @@ function App() {
                             onReset={resetColumnState}
                           />
                         )}
-                        <Text type="label" hasTabularNumbers>
-                          {visibleTrackCount}
-                          {filteredRowCount !== undefined &&
-                          state.collection &&
-                          filteredRowCount !== state.collection.size
-                            ? ` / ${state.collection.size}`
-                            : ""}{" "}
-                          tracks
-                        </Text>
+                        <HStack
+                          className="track-count-and-summary"
+                          gap={0}
+                          vAlign="center"
+                        >
+                          <Text type="label" hasTabularNumbers>
+                            {visibleTrackCount}
+                            {filteredRowCount !== undefined &&
+                            state.collection &&
+                            filteredRowCount !== state.collection.size
+                              ? ` / ${state.collection.size}`
+                              : ""}{" "}
+                            tracks
+                          </Text>
+                          {!narrow && state.collection && viewSummary && (
+                            <StackItem
+                              size="fill"
+                              className="view-summary"
+                              ref={measureSummary}
+                            >
+                              {summaryFits && (
+                                <Tooltip
+                                  content={viewSummary}
+                                  placement="above"
+                                  focusTrigger="always"
+                                >
+                                  <HStack
+                                    className="view-summary-trigger"
+                                    tabIndex={0}
+                                  >
+                                    <Text
+                                      type="supporting"
+                                      color="secondary"
+                                      maxLines={1}
+                                      hasTruncateTooltip={false}
+                                    >
+                                      {viewSummary}
+                                    </Text>
+                                  </HStack>
+                                </Tooltip>
+                              )}
+                            </StackItem>
+                          )}
+                        </HStack>
                       </>
                     )}
                   </HStack>
