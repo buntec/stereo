@@ -1604,6 +1604,11 @@ impl Throttle {
     }
 
     async fn wait(&self) {
+        self.wait_checked(|| Ok(())).await.unwrap();
+    }
+
+    /// A request canceled by the final check doesn't take a turn from the next waiter.
+    async fn wait_checked(&self, check: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
         let mut last = self.last.lock().await;
         loop {
             let next = last.map(|last| last + self.interval);
@@ -1617,7 +1622,9 @@ impl Throttle {
             // Checked again after sleeping, for a pause that began meanwhile.
             tokio::time::sleep_until(until).await;
         }
+        check()?;
         *last = Some(tokio::time::Instant::now());
+        Ok(())
     }
 
     fn pause(&self, duration: std::time::Duration) {
@@ -2239,7 +2246,6 @@ fn parse_duration_secs(text: &str) -> Option<u32> {
 
 /// How long YouTube searches go straight to IPv4 once that got past a refusal.
 const YT_IPV4_TTL: Duration = Duration::from_secs(3600);
-static YT_PREFER_IPV4_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// YouTube refused a search for the address it came from, as it does with addresses it suspects
 /// of automated queries.
@@ -2250,14 +2256,198 @@ impl std::fmt::Display for YtSearchRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "YouTube is refusing searches from your network (HTTP {}), most likely as suspected \
-             automated queries; try again later or from another network",
-            self.0.as_u16()
+            "YouTube is refusing searches from your network (HTTP {}), likely because it suspects \
+             automated queries — try again in {} minutes or switch networks and run “Health check”",
+            self.0.as_u16(),
+            YT_REFUSAL_PAUSE.as_secs() / 60
         )
     }
 }
 
 impl std::error::Error for YtSearchRefused {}
+
+/// Paces YouTube searches: a search needs one or two per candidate track, and YouTube refuses
+/// addresses that send too many.
+static YT_SEARCHES: LazyLock<YtSearches> = LazyLock::new(YtSearches::new);
+const YT_SEARCH_INTERVAL: Duration = Duration::from_millis(300);
+
+/// How long to pause after a refusal. Further requests may prolong the block.
+const YT_REFUSAL_PAUSE: Duration = Duration::from_secs(5 * 60);
+
+/// YouTube's last refusal, unless it answered a request started after that refusal.
+struct YtRefusal(Mutex<Option<(Instant, wreq::StatusCode)>>);
+
+impl YtRefusal {
+    /// Fails if YouTube refused a search less than [`YT_REFUSAL_PAUSE`] before `now`.
+    fn check(&self, now: Instant) -> anyhow::Result<()> {
+        match *self.0.lock().unwrap() {
+            Some((at, status)) if now.saturating_duration_since(at) < YT_REFUSAL_PAUSE => {
+                Err(YtSearchRefused(status).into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn record<T>(&self, started: Instant, received: Instant, result: &anyhow::Result<T>) {
+        let mut refusal = self.0.lock().unwrap();
+        match result {
+            Ok(_) => {
+                // A response already in flight when the block began can't confirm recovery.
+                if refusal.is_some_and(|(at, _)| at < started) {
+                    *refusal = None;
+                }
+            }
+            Err(e) => {
+                if let Some(YtSearchRefused(status)) = e.downcast_ref() {
+                    *refusal = Some((received, *status));
+                }
+            }
+        }
+    }
+}
+
+/// Recent YouTube search results by query and limit, so that repeating a search, or finding
+/// the same track in another one, doesn't ask YouTube again.
+const YT_RESULTS_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const YT_RESULTS_MAX: usize = 5000;
+
+#[derive(Default)]
+struct YtResults(HashMap<(String, usize), (Instant, Vec<YTVideo>)>);
+
+impl YtResults {
+    fn get(&self, now: Instant, query: &str, limit: usize) -> Option<Vec<YTVideo>> {
+        let (at, videos) = self.0.get(&(query.to_string(), limit))?;
+        (now.saturating_duration_since(*at) < YT_RESULTS_TTL).then(|| videos.clone())
+    }
+
+    /// Keeps `videos`, unless there are none: a missing video may be uploaded any time.
+    fn insert(&mut self, now: Instant, query: &str, limit: usize, videos: &[YTVideo]) {
+        if videos.is_empty() {
+            return;
+        }
+        if self.0.len() >= YT_RESULTS_MAX {
+            self.0
+                .retain(|_, (at, _)| now.saturating_duration_since(*at) < YT_RESULTS_TTL);
+        }
+        if self.0.len() >= YT_RESULTS_MAX {
+            let oldest = self.0.iter().min_by_key(|(_, (at, _))| *at);
+            if let Some(key) = oldest.map(|(key, _)| key.clone()) {
+                self.0.remove(&key);
+            }
+        }
+        self.0
+            .insert((query.to_string(), limit), (now, videos.to_vec()));
+    }
+}
+
+type YtQueryLock = tokio::sync::Mutex<()>;
+
+#[derive(Clone, Copy)]
+enum YtSearchMode {
+    Lookup,
+    HealthCheck,
+}
+
+struct YtSearches {
+    throttle: Throttle,
+    refusal: YtRefusal,
+    prefer_ipv4_until: Mutex<Option<Instant>>,
+    results: Mutex<YtResults>,
+    pending: Mutex<HashMap<(String, usize), std::sync::Weak<YtQueryLock>>>,
+}
+
+impl YtSearches {
+    fn new() -> Self {
+        Self {
+            throttle: Throttle::new(YT_SEARCH_INTERVAL),
+            refusal: YtRefusal(Mutex::new(None)),
+            prefer_ipv4_until: Mutex::new(None),
+            results: Mutex::default(),
+            pending: Mutex::default(),
+        }
+    }
+
+    /// Only callers own the lock. Cancellation releases the next waiter and abandoned
+    /// queries are pruned on the next miss.
+    fn query_lock(&self, query: &str, limit: usize) -> Arc<YtQueryLock> {
+        let mut pending = self.pending.lock().unwrap();
+        pending.retain(|_, lock| lock.strong_count() > 0);
+        let entry = pending.entry((query.to_string(), limit)).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(YtQueryLock::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
+    }
+
+    async fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        fetch: impl std::future::Future<Output = anyhow::Result<Vec<YTVideo>>>,
+    ) -> anyhow::Result<Vec<YTVideo>> {
+        let cached = || {
+            self.results
+                .lock()
+                .unwrap()
+                .get(Instant::now(), query, limit)
+        };
+        if let Some(videos) = cached() {
+            return Ok(videos);
+        }
+        self.refusal.check(Instant::now())?;
+
+        // Another provider may be matching exactly the same track.
+        let lock = self.query_lock(query, limit);
+        let _guard = lock.lock().await;
+        if let Some(videos) = cached() {
+            return Ok(videos);
+        }
+        // A refusal during the wait should drain the queue without spending a turn per miss.
+        self.throttle
+            .wait_checked(|| self.refusal.check(Instant::now()))
+            .await?;
+        let videos = fetch.await?;
+        self.results
+            .lock()
+            .unwrap()
+            .insert(Instant::now(), query, limit, &videos);
+        Ok(videos)
+    }
+
+    /// Another lookup can start a pause while this one is in flight. Check before each
+    /// client and address retry, without counting a skipped request as a fresh refusal.
+    async fn request<Fut>(
+        &self,
+        mode: YtSearchMode,
+        send: impl Fn(bool) -> Fut,
+    ) -> anyhow::Result<serde_json::Value>
+    where
+        Fut: std::future::Future<Output = anyhow::Result<serde_json::Value>>,
+    {
+        let pause = match mode {
+            YtSearchMode::Lookup => Some(&self.refusal),
+            YtSearchMode::HealthCheck => None,
+        };
+        let started = Instant::now();
+        if let Some(pause) = pause {
+            pause.check(started)?;
+        }
+        let data = with_ipv4_fallback(&self.prefer_ipv4_until, pause, send).await;
+        self.refusal.record(started, Instant::now(), &data);
+        data
+    }
+}
+
+async fn yt_search(client: &Client, query: &str, limit: usize) -> anyhow::Result<Vec<YTVideo>> {
+    YT_SEARCHES
+        .search(
+            query,
+            limit,
+            yt_search_clients(client, query, limit, YtSearchMode::Lookup),
+        )
+        .await
+}
 
 /// Sends a YouTube search, over IPv4 only if `ipv4`.
 async fn yt_search_request(
@@ -2286,11 +2476,13 @@ async fn yt_search_request(
 /// remembers that it did, so that later searches start there.
 async fn with_ipv4_fallback<T, Fut>(
     prefer_ipv4_until: &Mutex<Option<Instant>>,
+    pause: Option<&YtRefusal>,
     search: impl Fn(bool) -> Fut,
 ) -> anyhow::Result<T>
 where
     Fut: std::future::Future<Output = anyhow::Result<T>>,
 {
+    let can_retry = || pause.is_none_or(|p| p.check(Instant::now()).is_ok());
     let preferred = *prefer_ipv4_until.lock().unwrap();
     if preferred.is_some_and(|until| Instant::now() < until) {
         let ipv4_error = match search(true).await {
@@ -2304,35 +2496,49 @@ where
                 *current = None;
             }
         }
+        if !can_retry() {
+            return Err(ipv4_error);
+        }
         return match search(false).await {
             // Preserve a refusal in either direction so we don't retry every client.
             Err(_) if ipv4_error.is::<YtSearchRefused>() => Err(ipv4_error),
             result => result,
         };
     }
-    match search(false).await {
-        Err(refused) if refused.is::<YtSearchRefused>() => match search(true).await {
-            Ok(found) => {
-                tracing::info!("YouTube refused a search, but answers over IPv4");
-                *prefer_ipv4_until.lock().unwrap() = Some(Instant::now() + YT_IPV4_TTL);
-                Ok(found)
-            }
-            Err(e) => {
-                tracing::debug!("YouTube search over IPv4 failed too: {e:#}");
-                Err(refused)
-            }
-        },
-        result => result,
+    let refused = match search(false).await {
+        Err(e) if e.is::<YtSearchRefused>() && can_retry() => e,
+        result => return result,
+    };
+    match search(true).await {
+        Ok(found) => {
+            tracing::info!("YouTube refused a search, but answers over IPv4");
+            *prefer_ipv4_until.lock().unwrap() = Some(Instant::now() + YT_IPV4_TTL);
+            Ok(found)
+        }
+        Err(e) => {
+            tracing::debug!("YouTube search over IPv4 failed too: {e:#}");
+            Err(refused)
+        }
     }
+}
+
+/// Always asks YouTube, as the health check needs. Other callers use [`yt_search`].
+pub async fn yt_search_simple(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<YTVideo>> {
+    yt_search_clients(client, query, limit, YtSearchMode::HealthCheck).await
 }
 
 /// Searches YouTube with each of `YT_CLIENTS` in turn until one finds videos. Finding none is
 /// `Ok` once a client has answered with search results; only when none did (network errors,
 /// error statuses, responses without results) is it an error, the last client's.
-pub async fn yt_search_simple(
+async fn yt_search_clients(
     client: &Client,
     query: &str,
     limit: usize,
+    mode: YtSearchMode,
 ) -> anyhow::Result<Vec<YTVideo>> {
     let mut answered = false;
     let mut last_error = None;
@@ -2342,10 +2548,9 @@ pub async fn yt_search_simple(
             "query": query,
         });
 
-        let data = with_ipv4_fallback(&YT_PREFER_IPV4_UNTIL, |ipv4| {
-            yt_search_request(client, &body, ipv4)
-        })
-        .await;
+        let data = YT_SEARCHES
+            .request(mode, |ipv4| yt_search_request(client, &body, ipv4))
+            .await;
         let data = match data {
             Ok(data) => data,
             // The address is refused, whatever the client.
@@ -2425,10 +2630,10 @@ const YT_FIND_LIMIT: usize = 20;
 /// longer than `MAX_VIDEO_LENGTH_SECS`) is still returned, with its id only and no title.
 pub async fn yt_find_videos(client: &Client, query: &str) -> anyhow::Result<Vec<YTVideo>> {
     let Some(id) = parse_youtube_video_id(query) else {
-        return yt_search_simple(client, query, YT_FIND_LIMIT).await;
+        return yt_search(client, query, YT_FIND_LIMIT).await;
     };
     // Searching for a video's id usually finds it, which gives its title and channel.
-    let found = yt_search_simple(client, &id, 5)
+    let found = yt_search(client, &id, 5)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -3053,7 +3258,7 @@ async fn find_best_match(client: &Client, raw: &RawTrack) -> anyhow::Result<Opti
     };
     let q = raw.yt_query();
     let mut error = None;
-    let mut candidates = match yt_search_simple(client, &q, YT_CANDIDATE_LIMIT).await {
+    let mut candidates = match yt_search(client, &q, YT_CANDIDATE_LIMIT).await {
         Ok(candidates) => candidates,
         Err(e) if e.is::<YtSearchRefused>() => return Err(e),
         Err(e) => {
@@ -3067,7 +3272,7 @@ async fn find_best_match(client: &Client, raw: &RawTrack) -> anyhow::Result<Opti
 
     if let Some(label) = raw.expected_label() {
         let fallback_q = format!("{q} {label}");
-        match yt_search_simple(client, &fallback_q, YT_CANDIDATE_LIMIT).await {
+        match yt_search(client, &fallback_q, YT_CANDIDATE_LIMIT).await {
             Ok(more) => {
                 if let Some(best) = choose_best_match(raw, more.clone()) {
                     return Ok(Some(confirmed(best)));
@@ -4381,8 +4586,8 @@ impl<'a, T> MatchOrder<'a, T> {
 
 // Beatport's bot detection is the reason `create_client` impersonates Chrome's TLS
 // fingerprint at all (see CLAUDE.md); keep the artist/label fan-out modest so we don't turn
-// that into a losing battle. YouTube isn't as sensitive, so its match-resolution step below
-// gets a wider budget.
+// that into a losing battle. YouTube match resolution overlaps more, but `YT_SEARCHES` sets its
+// pace.
 const NEW_RELEASES_CONCURRENCY: usize = 8;
 const MATCH_CONCURRENCY: usize = 12;
 /// The most results a search returns, whatever the client asks for, since every result costs
@@ -5844,16 +6049,16 @@ mod youtube_failure_tests {
                 }
             }
         };
-        assert_eq!(with_ipv4_fallback(&prefer, search).await.unwrap(), 1);
+        assert_eq!(with_ipv4_fallback(&prefer, None, search).await.unwrap(), 1);
         // The next search starts there.
-        assert_eq!(with_ipv4_fallback(&prefer, search).await.unwrap(), 1);
+        assert_eq!(with_ipv4_fallback(&prefer, None, search).await.unwrap(), 1);
         assert_eq!(*tried.lock().unwrap(), [false, true, true]);
     }
 
     #[tokio::test]
     async fn keeps_the_refusal_when_ipv4_fails_too() {
         let prefer = Mutex::new(None);
-        let result: anyhow::Result<()> = with_ipv4_fallback(&prefer, |ipv4| async move {
+        let result: anyhow::Result<()> = with_ipv4_fallback(&prefer, None, |ipv4| async move {
             Err(if ipv4 {
                 anyhow::anyhow!("no route")
             } else {
@@ -5868,7 +6073,7 @@ mod youtube_failure_tests {
     #[tokio::test]
     async fn returns_to_normal_when_preferred_ipv4_fails() {
         let prefer = Mutex::new(Some(Instant::now() + YT_IPV4_TTL));
-        let result = with_ipv4_fallback(&prefer, |ipv4| async move {
+        let result = with_ipv4_fallback(&prefer, None, |ipv4| async move {
             if ipv4 {
                 Err(refused())
             } else {
@@ -5886,7 +6091,7 @@ mod youtube_failure_tests {
         let renewed = original + YT_IPV4_TTL;
         let prefer = Mutex::new(Some(original));
         let preference = &prefer;
-        with_ipv4_fallback(&prefer, |ipv4| async move {
+        with_ipv4_fallback(&prefer, None, |ipv4| async move {
             if ipv4 {
                 *preference.lock().unwrap() = Some(renewed);
                 return Err(refused());
@@ -5901,7 +6106,7 @@ mod youtube_failure_tests {
     #[tokio::test]
     async fn preferred_ipv4_refusal_survives_a_failed_normal_retry() {
         let prefer = Mutex::new(Some(Instant::now() + YT_IPV4_TTL));
-        let result: anyhow::Result<()> = with_ipv4_fallback(&prefer, |ipv4| async move {
+        let result: anyhow::Result<()> = with_ipv4_fallback(&prefer, None, |ipv4| async move {
             Err(if ipv4 {
                 refused()
             } else {
@@ -5910,6 +6115,169 @@ mod youtube_failure_tests {
         })
         .await;
         assert!(result.unwrap_err().is::<YtSearchRefused>());
+    }
+
+    #[test]
+    fn a_refusal_pauses_searches_from_the_time_it_arrives() {
+        let refusal = YtRefusal(Mutex::new(None));
+        let now = Instant::now();
+        assert!(refusal.check(now).is_ok());
+        refusal.record::<()>(now, now, &Err(anyhow::anyhow!("no route")));
+        assert!(refusal.check(now).is_ok());
+
+        let received = now + Duration::from_secs(1);
+        refusal.record::<()>(now, received, &Err(refused()));
+        assert!(refusal.check(received).is_err());
+        // Other failures say nothing about the refusal.
+        refusal.record::<()>(received, received, &Err(anyhow::anyhow!("no route")));
+        assert!(refusal.check(now + YT_REFUSAL_PAUSE).is_err());
+        assert!(refusal.check(received + YT_REFUSAL_PAUSE).is_ok());
+    }
+
+    #[test]
+    fn only_a_request_started_after_a_refusal_can_end_the_pause() {
+        let refusal = YtRefusal(Mutex::new(None));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        refusal.record::<()>(at(300), at(500), &Err(refused()));
+        refusal.record(at(0), at(900), &Ok(()));
+        assert!(refusal.check(at(900)).unwrap_err().is::<YtSearchRefused>());
+
+        // A health check started during the pause can confirm recovery.
+        refusal.record(at(1000), at(1200), &Ok(()));
+        assert!(refusal.check(at(1200)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_concurrent_pause_stops_address_and_client_retries() {
+        for prefer_ipv4 in [false, true] {
+            let searches = YtSearches::new();
+            if prefer_ipv4 {
+                *searches.prefer_ipv4_until.lock().unwrap() = Some(Instant::now() + YT_IPV4_TTL);
+            }
+            let result = searches
+                .request(YtSearchMode::Lookup, |ipv4| {
+                    assert_eq!(ipv4, prefer_ipv4, "retried on the other address");
+                    async {
+                        let now = Instant::now();
+                        searches.refusal.record::<()>(now, now, &Err(refused()));
+                        Err(refused())
+                    }
+                })
+                .await;
+            assert!(result.unwrap_err().is::<YtSearchRefused>());
+            let before = *searches.refusal.0.lock().unwrap();
+            let retry = searches
+                .request(YtSearchMode::Lookup, |_| async {
+                    panic!("retried with the next client")
+                })
+                .await;
+            assert!(retry.unwrap_err().is::<YtSearchRefused>());
+            assert_eq!(*searches.refusal.0.lock().unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn health_check_can_still_retry_and_end_a_pause() {
+        let searches = YtSearches::new();
+        let earlier = Instant::now() - Duration::from_secs(1);
+        searches
+            .refusal
+            .record::<()>(earlier, earlier, &Err(refused()));
+        searches
+            .request(YtSearchMode::HealthCheck, |ipv4| async move {
+                if ipv4 {
+                    Ok(serde_json::json!({}))
+                } else {
+                    Err(refused())
+                }
+            })
+            .await
+            .unwrap();
+        assert!(searches.refusal.check(Instant::now()).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_searches_share_results_even_during_a_later_pause() {
+        let searches = YtSearches::new();
+        let first = searches.search("track", 5, async {
+            tokio::time::sleep(YT_SEARCH_INTERVAL * 2).await;
+            Ok(vec![YTVideo {
+                id: "first".into(),
+                title: "Track".into(),
+                channel: "Artist".into(),
+                duration_secs: Some(180),
+            }])
+        });
+        let repeat = || searches.search("track", 5, async { panic!("duplicate lookup") });
+        let (one, two) = tokio::join!(biased; first, repeat());
+        assert_eq!(one.unwrap()[0].id, two.unwrap()[0].id);
+        let now = Instant::now();
+        searches.refusal.record::<()>(now, now, &Err(refused()));
+        assert_eq!(repeat().await.unwrap()[0].id, "first");
+        let miss = searches
+            .search("track", 20, async { panic!("paused") })
+            .await;
+        assert!(miss.unwrap_err().is::<YtSearchRefused>());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canceling_a_lookup_releases_its_duplicate() {
+        let searches = YtSearches::new();
+        let start = tokio::time::Instant::now();
+        let mut first = Box::pin(searches.search("track", 5, std::future::pending()));
+        let mut second = Box::pin(searches.search("track", 5, async { Ok(vec![]) }));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(first);
+        assert!(second.await.unwrap().is_empty());
+        // The first request was already sent, so its replacement still has to wait.
+        assert!(start.elapsed() >= YT_SEARCH_INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_drains_queued_searches_in_one_interval() {
+        let searches = YtSearches::new();
+        let start = tokio::time::Instant::now();
+        let first = searches.search("first", 5, async {
+            let started = Instant::now();
+            tokio::task::yield_now().await;
+            let error = Err(refused());
+            searches.refusal.record(started, Instant::now(), &error);
+            error
+        });
+        let queued = |q| searches.search(q, 5, async { panic!("queued request escaped") });
+        let (a, b, c) = tokio::join!(biased; first, queued("second"), queued("third"));
+        for result in [a, b, c] {
+            assert!(result.unwrap_err().is::<YtSearchRefused>());
+        }
+        assert!(start.elapsed() < YT_SEARCH_INTERVAL * 2);
+    }
+
+    #[test]
+    fn keeps_found_videos_for_a_while() {
+        let video = YTVideo {
+            title: "One More Time".into(),
+            id: "FGBhQbmPwH8".into(),
+            channel: "Daft Punk".into(),
+            duration_secs: Some(321),
+        };
+        let mut results = YtResults::default();
+        let now = Instant::now();
+        results.insert(now, "nothing", 5, &[]);
+        assert!(results.get(now, "nothing", 5).is_none());
+
+        results.insert(now, "found", 5, std::slice::from_ref(&video));
+        assert_eq!(results.get(now, "found", 5).unwrap()[0].id, video.id);
+        assert!(results.get(now, "found", 20).is_none());
+        assert!(results.get(now + YT_RESULTS_TTL, "found", 5).is_none());
+
+        let later = now + Duration::from_secs(1);
+        for i in 0..YT_RESULTS_MAX {
+            results.insert(later, &i.to_string(), 5, std::slice::from_ref(&video));
+        }
+        assert_eq!(results.0.len(), YT_RESULTS_MAX);
+        assert!(results.get(later, "found", 5).is_none());
     }
 
     #[test]
@@ -5926,6 +6294,9 @@ mod youtube_failure_tests {
             failures.take::<()>(Err(refused()));
         }
         assert!(failures.give_up());
-        assert!(failures.message().unwrap().contains("HTTP 403"));
+        let message = failures.message().unwrap();
+        assert!(message.contains("HTTP 403"));
+        assert!(message.contains("try again in 5 minutes"));
+        assert!(message.contains("run “Health check”"));
     }
 }
