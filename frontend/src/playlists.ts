@@ -1,4 +1,4 @@
-import { trackHeaders, TRACKS_DEFAULT_SORT } from "./trackColumns.ts";
+import { trackColumnName, TRACKS_DEFAULT_SORT } from "./trackColumns.ts";
 import {
   playlistSyncKey,
   type IPlaylist,
@@ -70,7 +70,7 @@ function describeCondition(
   field: string,
   condition: Condition,
 ): [subject: string, predicate: string] {
-  const name = trackHeaders[field] ?? "Unknown column";
+  const name = trackColumnName(field);
   const { type, filterType, filter, filterTo } = condition;
   if (type === "blank") return [name, "is blank"];
   if (type === "notBlank") return [name, "is not blank"];
@@ -135,10 +135,10 @@ function describeFilter(field: string, model: unknown) {
 
 function describeSort({ colId, sort }: SortModelItem) {
   const asc = sort === "asc";
-  const name = trackHeaders[colId] ?? "Unknown column";
+  const name = trackColumnName(colId);
   if (colId === "release_date" || colId === "last_played")
     return `${name}, ${asc ? "oldest first" : "newest first"}`;
-  if (["bpm", "rating", "play_count", "bp_id"].includes(colId))
+  if (["bpm", "rating", "play_count", "bp_id", "length"].includes(colId))
     return `${name}, ${asc ? "low to high" : "high to low"}`;
   return `${name}, ${asc ? "A to Z" : "Z to A"}`;
 }

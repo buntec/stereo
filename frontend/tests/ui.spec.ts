@@ -2303,6 +2303,22 @@ test("view summaries describe the grid operators and column names", () => {
   ).toBe("Release is blank · Spotify ID (unsupported filter)");
 });
 
+test("saved views use readable labels even for fields outside the collection grid", () => {
+  expect(
+    describeView({
+      filter_model: {
+        mix_name: { filterType: "text", type: "contains", filter: "dub" },
+      },
+      sort_model: [
+        { colId: "length", sort: "asc" },
+        { colId: "constructor", sort: "desc" },
+      ],
+    }),
+  ).toBe(
+    "Mix contains “dub” · by Length, low to high, then Unknown column, Z to A",
+  );
+});
+
 test("only the playlist description includes the default order and limit", () => {
   const view = {
     filter_model: {},
