@@ -74,6 +74,37 @@
   Search results stream back to the client incrementally via
   `MsgServer::SearchResult`/`SearchComplete` over an mpsc channel, not as one batch response.
 
+## Importing one YouTube video
+
+`lookup-youtube-video` accepts a video URL or an 11-character ID. A watch link
+with a playlist still selects the video. The session checks the open collection
+for that ID before spawning the lookup. YouTube oEmbed supplies the upload title
+and channel directly, including for long videos excluded from search. When
+oEmbed fails, for instance because a public video disables embedding, Stereo
+tries `yt_find_videos` with the canonical watch URL. A search hit must have a
+title. Only this fallback supplies a duration, stored in seconds when available.
+
+`youtube_track` removes presentation tags, keeps the mix name and takes the
+artist from the title when present. On a Topic channel the channel gives the
+artist. Featured artists and credits joined by “x” or “vs.” are split out.
+An ampersand may belong to a single name such as “Above & Beyond”, so the
+draft keeps that credit together unless a catalog match resolves it.
+The lookup uses the same catalog searches as **Fill missing metadata**,
+with an extra check that the normalized title, artists and mix each agree.
+Artist order can vary, but word order matters in the title and mix. A featured
+credit in the title counts as an artist on either side of the comparison.
+If no candidate qualifies or the searches fail or time out, the draft keeps
+the YouTube metadata.
+
+`YouTubeVideoImportDialog` shows the original upload alongside the editable
+draft. After correcting a title or credit, **Fill missing metadata** retries
+with the usual manual matching rules. Editing or closing the draft while the
+request runs discards its result.
+
+Only **Add track** sends `add-tracks`, with the original collection path
+and overwriting disabled. The server checks the path again and skips duplicates
+at insertion in case another session added the video during review.
+
 ## Provider integrations
 
 - **`apple_music.rs`** — Apple Music search through Apple's public iTunes Search API (JSON, no

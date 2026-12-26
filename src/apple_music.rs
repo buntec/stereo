@@ -283,7 +283,7 @@ fn artist_slug(url: &str) -> Option<String> {
 /// Splits a trailing bracketed version off a title, keeping its case: "Song [Extended Mix]" ->
 /// ("Song", "Extended Mix"), and nested ones whole: "Song [A Remix [B Respray]]" -> ("Song",
 /// "A Remix [B Respray]"). A trailing group that isn't a version (e.g. "(Bam Bam)") stays put.
-fn split_mix(title: &str) -> (String, Option<String>) {
+pub(crate) fn split_mix(title: &str) -> (String, Option<String>) {
     let Some(start) = trailing_group_start(title) else {
         return (title.to_string(), None);
     };
@@ -302,7 +302,7 @@ fn split_mix(title: &str) -> (String, Option<String>) {
 }
 
 /// Where the bracketed group that ends `title` opens: the bracket paired with its last one.
-fn trailing_group_start(title: &str) -> Option<usize> {
+pub(crate) fn trailing_group_start(title: &str) -> Option<usize> {
     if !title.ends_with([')', ']']) {
         return None;
     }
@@ -328,7 +328,7 @@ static FEATURED_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Takes Apple's "(feat. X)" out of a title, returning each such credit with its names: the stores
 /// this app mostly takes metadata from credit featured artists as artists, not in the title.
-fn split_featured(title: &str) -> (String, Vec<(String, Vec<String>)>) {
+pub(crate) fn split_featured(title: &str) -> (String, Vec<(String, Vec<String>)>) {
     let featured = FEATURED_RE
         .captures_iter(title)
         .map(|caps| {
