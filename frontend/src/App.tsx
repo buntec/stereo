@@ -1285,7 +1285,9 @@ function App() {
   );
   const [isGridDefaultView, setIsGridDefaultView] = useState(true);
 
-  const pendingCollection = useRef<{ path: string } | null>(null);
+  const collectionSelection = useRef<{ path: string; pending: boolean } | null>(
+    null,
+  );
   const wsOnMessage = useCallback(
     (msg: ServerMsg | ServerMsg[]) => {
       // The audio cache's state lives in its own store (AudioCache.ts).
@@ -1299,8 +1301,8 @@ function App() {
         // set-collection is in flight. Don't switch back to its old view.
         if (
           m.type === "collection-info" &&
-          pendingCollection.current &&
-          m.collection?.path !== pendingCollection.current.path
+          collectionSelection.current?.pending &&
+          m.collection?.path !== collectionSelection.current.path
         )
           return;
         forgetMissingWaveforms(m);
@@ -2742,22 +2744,26 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.collection, state.collection_is_valid]);
 
-  // Wait for the repo to list this path. Refreshing the list alone mustn't
-  // reopen the old collection just before a create/import opens the new one.
-  const listedPath = state.collections?.find(
-    (c) => c.path === settings.collectionPath,
-  )?.path;
+  // Reopen after a repo sync closes the database, even if the path stays
+  // the same. Ordinary list updates (e.g. before create/import finishes)
+  // mustn't reopen the old collection.
   useEffect(() => {
-    if (!listedPath) return;
-    const selection = { path: listedPath };
-    pendingCollection.current = selection;
-    // WebSocket resolves callbacks before dispatching the reply, including
-    // errors. An earlier request mustn't clear a newer selection.
-    requestReply({ type: "set-collection", path: listedPath }, () => {
-      if (pendingCollection.current === selection)
-        pendingCollection.current = null;
+    const path = settings.collectionPath;
+    if (!state.collections?.some((c) => c.path === path)) {
+      collectionSelection.current = null;
+      return;
+    }
+    if (collectionSelection.current?.path === path) return;
+    const selection = { path, pending: true };
+    collectionSelection.current = selection;
+    // WebSocket resolves callbacks before dispatching the reply. A failed
+    // selection can be retried the next time the repo lists its collections.
+    requestReply({ type: "set-collection", path }, (msg) => {
+      if (collectionSelection.current !== selection) return;
+      if ("collection" in msg && msg.collection) selection.pending = false;
+      else collectionSelection.current = null;
     });
-  }, [listedPath, requestReply]);
+  }, [settings.collectionPath, state.collections, requestReply]);
 
   const currentView = useMemo(
     () => ({
@@ -3460,6 +3466,7 @@ function App() {
                         if (path) {
                           // The server has already switched to (and is syncing) the clone.
                           activeRepo.current = path;
+                          collectionSelection.current = null;
                           setSettings((s) => ({ ...s, repoPath: path }));
                         }
                       }
@@ -3471,8 +3478,11 @@ function App() {
                         { type: "set-git-remote", repo, url },
                         (msg) => {
                           // Else an error reply (the backend notifies why) or a lost connection.
-                          if (msg.type === "set-git-remote-reply") resolve();
-                          else reject(new Error(msg.type));
+                          if (msg.type === "set-git-remote-reply") {
+                            if (repo === activeRepo.current)
+                              collectionSelection.current = null;
+                            resolve();
+                          } else reject(new Error(msg.type));
                         },
                       ),
                     )
@@ -3480,10 +3490,14 @@ function App() {
                   syncState={state.git_sync_state}
                   syncMessage={state.git_sync_message}
                   syncRetryable={state.git_sync_retryable}
-                  onRetrySync={() => sendMsg({ type: "retry-git-sync" })}
-                  onResolveConflict={(strategy) =>
-                    sendMsg({ type: "resolve-git-conflict", strategy })
-                  }
+                  onRetrySync={() => {
+                    collectionSelection.current = null;
+                    sendMsg({ type: "retry-git-sync" });
+                  }}
+                  onResolveConflict={(strategy) => {
+                    collectionSelection.current = null;
+                    sendMsg({ type: "resolve-git-conflict", strategy });
+                  }}
                   onShowStats={
                     hasCollectionStats(state.collection_stats)
                       ? () => setStatsOpen(true)

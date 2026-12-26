@@ -4288,6 +4288,46 @@ async function filterAndSwitchCollection(page: Page) {
   await expect(collectionMenu(page)).toHaveText("Other");
 }
 
+test("retrying Git sync reopens the same collection with its playlist", async ({
+  page,
+}) => {
+  const { send, messages, collection } = await openWarmup(page);
+  send({
+    type: "git-sync-status",
+    state: "conflict-requires-attention",
+    message: "Retry to reconcile changes",
+    retryable: true,
+  });
+  await page.getByRole("button", { name: "Sync conflict: Retry sync" }).click();
+  await expect
+    .poll(() => messages.some((m) => m.type === "retry-git-sync"))
+    .toBe(true);
+  // activate_repo closed the database. The session needs set-collection
+  // again even if the same path is still in the updated list.
+  const before = messages.length;
+  send([
+    {
+      type: "git-sync-status",
+      state: "synced",
+      message: "Synchronized",
+      retryable: false,
+    },
+    { type: "collections", collections: [collection] },
+    { type: "git-remote", url: null },
+    { type: "playlists", playlists: [warmup] },
+  ]);
+  await expect
+    .poll(
+      () =>
+        messages.slice(before).find((m) => m.type === "set-collection")?.path,
+    )
+    .toBe(collection.path);
+  await expect(
+    page.getByRole("button", { name: "Warmup", exact: true }),
+  ).toBeVisible();
+  await expectFilteredView(page);
+});
+
 test("selecting the open collection keeps its playlist and view", async ({
   page,
 }) => {
