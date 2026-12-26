@@ -91,6 +91,8 @@ An ampersand may belong to a single name such as “Above & Beyond”, so the
 draft keeps that credit together unless a catalog match resolves it.
 The lookup uses the same catalog searches as **Fill missing metadata**,
 with an extra check that the normalized title, artists and mix each agree.
+Artist order can vary, but word order matters in the title and mix. A featured
+credit in the title counts as an artist on either side of the comparison.
 If no candidate qualifies or the searches fail or time out, the draft keeps
 the YouTube metadata.
 

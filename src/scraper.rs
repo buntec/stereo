@@ -2149,6 +2149,35 @@ fn youtube_mix(name: &str, topic: bool) -> (String, Option<String>) {
     (name.to_owned(), None)
 }
 
+/// Treat featured artists the same whether listed as artists or in the title.
+/// Keep ambiguous text like "feat. Singer Luna Bootleg" in the title so a
+/// catalog original can't match by dropping the entire suffix.
+fn video_credits(name: &str, artists: &mut Vec<String>) -> String {
+    static INLINE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)\s+(?:feat\.?|ft\.?|featuring)\s+").unwrap());
+    let mut add = |credit: &str| {
+        for part in CREDIT_SEPARATOR.split(credit).map(str::trim) {
+            if !part.is_empty() && !artists.iter().any(|a| a.eq_ignore_ascii_case(part)) {
+                artists.push(part.to_owned());
+            }
+        }
+    };
+    let (mut title, featured) = apple_music::split_featured(name);
+    for (credit, _) in featured {
+        add(&credit);
+    }
+    if let Some(marker) = INLINE.find(&title) {
+        let tail = &title[marker.end()..];
+        let credit = tail.split(['(', ')', '[', ']', '|']).next().unwrap();
+        let credit = VIDEO_DASH.split(credit).next().unwrap().trim_end();
+        if !credit.is_empty() && extract_mix_tag(credit).is_none() {
+            add(credit);
+            title.replace_range(marker.start()..marker.end() + credit.len(), "");
+        }
+    }
+    title
+}
+
 fn youtube_track(video: &YTVideo) -> Track {
     let cleaned = VIDEO_ANNOTATION.replace_all(&video.title, "");
     let cleaned = VIDEO_SUFFIX.replace(&cleaned, "");
@@ -2179,14 +2208,7 @@ fn youtube_track(video: &YTVideo) -> Track {
         }
         _ => (vec![artist], name),
     };
-    let (name, featured) = apple_music::split_featured(name);
-    for (credit, _) in featured {
-        for part in CREDIT_SEPARATOR.split(&credit) {
-            if !part.is_empty() && !artists.iter().any(|a| a.eq_ignore_ascii_case(part)) {
-                artists.push(part.to_owned());
-            }
-        }
-    }
+    let name = video_credits(name, &mut artists);
     let (title, mix_name) = youtube_mix(&name, topic);
     Track {
         yt_id: video.id.clone(),
@@ -3652,7 +3674,7 @@ pub async fn fixup_track(client: Arc<Client>, track: Track) -> anyhow::Result<Op
 /// song by the same artist. Require agreement on each field for automatic imports.
 fn same_recording(track: &Track, raw: &RawTrack) -> bool {
     use crate::similar::words;
-    use crate::utils::{normalize_for_match, strip_artist_disambiguators, strip_feat};
+    use crate::utils::{normalize_for_match, strip_artist_disambiguators};
     let artists = |names: &[String]| {
         let credits = names
             .iter()
@@ -3661,12 +3683,10 @@ fn same_recording(track: &Track, raw: &RawTrack) -> bool {
         normalize_for_match(&strip_artist_disambiguators(&credits.join(" ")))
     };
     let mix = track.mix_name.as_deref().filter(|m| !is_original_mix(m));
-    // strip_feat removes everything after the credit, which can include a
-    // remix in the catalog title even when the mix field says "Original".
-    bracketed_mix_tags(&track.title.to_lowercase())
-        == bracketed_mix_tags(&raw.expected_title().to_lowercase())
-        && words(&strip_feat(&track.title)) == words(&strip_feat(raw.expected_title()))
-        && artists(&track.artists) == artists(raw.expected_artists())
+    let mut catalog_artists = raw.expected_artists().to_vec();
+    let catalog_title = video_credits(raw.expected_title(), &mut catalog_artists);
+    words(&track.title) == words(&catalog_title)
+        && artists(&track.artists) == artists(&catalog_artists)
         && mix.map(words) == raw.expected_mix().as_deref().map(words)
 }
 
@@ -6153,6 +6173,13 @@ mod remix_match_tests {
                 "Club Mix",
             ),
             ("Artist ft. Singer - Track", "Track", "Original Mix"),
+            ("Artist - Track feat. Singer", "Track", "Original Mix"),
+            ("Artist - Track ft. Singer - Club Mix", "Track", "Club Mix"),
+            (
+                "Artist - Track ft. Singer (Club Mix)",
+                "Track (feat. Singer)",
+                "Club Mix",
+            ),
             ("Artist featuring Singer - Track", "Track", "Original Mix"),
             ("Artist x Singer - Track", "Track", "Original Mix"),
             ("Artist vs. Singer - Track", "Track", "Original Mix"),
@@ -6216,6 +6243,18 @@ mod remix_match_tests {
             &remix,
             &RawTrack::Bp(bp_track("Love Me", "Moon Blue Remix"))
         ));
+    }
+
+    #[test]
+    fn video_import_does_not_erase_an_inline_feature_or_version() {
+        let original = RawTrack::Bp(bp_track("Just Like Magic", "Original Mix"));
+        for upload in [
+            "Aquarius Heaven - Just Like Magic feat. Singer",
+            "Aquarius Heaven - Just Like Magic ft. Singer Luna Bootleg",
+        ] {
+            let track = youtube_track(&video_from(upload, "Label"));
+            assert!(!same_recording(&track, &original), "{upload}");
+        }
     }
 
     #[test]
