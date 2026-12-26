@@ -2716,7 +2716,12 @@ function App() {
 
   // Auto-select collection when list changes after a repo switch
   useEffect(() => {
-    if (!state.collections || state.collections.length === 0) return;
+    if (!state.collections) return;
+    if (state.collections.length === 0) {
+      // Deleting the last collection leaves no fallback to switch to.
+      leavePlaylist();
+      return;
+    }
     // The collection-info effect follows a rename, even if the renamed
     // collection isn't first in the updated list.
     if (state.collection_renamed_from === settings.collectionPath) return;

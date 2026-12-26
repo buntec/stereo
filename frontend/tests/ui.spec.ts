@@ -4268,8 +4268,8 @@ async function expectDefaultView(page: Page) {
   ).toBeVisible();
 }
 
-async function openWarmup(page: Page) {
-  const app = await openApp(page, { extraCollections: [otherCollection] });
+async function openWarmup(page: Page, extraCollections = [otherCollection]) {
+  const app = await openApp(page, { extraCollections });
   app.send({ type: "playlists", playlists: [warmup] });
   await page.getByRole("button", { name: "Playlists", exact: true }).click();
   await page.getByRole("menuitemradio", { name: /Warmup/ }).click();
@@ -4356,6 +4356,23 @@ test("a repo switch clears the old playlist view when both lists arrive together
     { type: "playlists", playlists: [] },
   ]);
   await expect(collectionMenu(page)).toHaveText("Dance");
+  await expectDefaultView(page);
+});
+
+test("deleting the last collection leaves its playlist", async ({ page }) => {
+  const { send, collection } = await openWarmup(page, []);
+  send([
+    { type: "collections", collections: [] },
+    { type: "collection-info", collection: null },
+  ]);
+  await expect(
+    page.getByRole("heading", { name: "Create your first collection" }),
+  ).toBeVisible();
+  // A new collection can reuse the deleted one's path.
+  send([
+    { type: "collections", collections: [collection] },
+    { type: "collection-info", collection },
+  ]);
   await expectDefaultView(page);
 });
 
