@@ -71,23 +71,31 @@ function describeCondition(
   condition: Condition,
 ): [subject: string, predicate: string] {
   const name = trackColumnName(field);
+  const unsupported: [string, string] = [name, "(unsupported filter)"];
+  if (!condition || typeof condition.type !== "string") return unsupported;
   const { type, filterType, filter, filterTo } = condition;
   if (type === "blank") return [name, "is blank"];
   if (type === "notBlank") return [name, "is not blank"];
 
-  if (filterType === "text" && Object.hasOwn(textOperators, type))
+  if (
+    filterType === "text" &&
+    typeof filter === "string" &&
+    Object.hasOwn(textOperators, type)
+  )
     return [name, `${textOperators[type]} “${filter}”`];
-  if (filterType === "date") {
+  if (filterType === "date" && typeof condition.dateFrom === "string") {
     const subject = field === "release_date" ? "Released" : name;
-    const from = condition.dateFrom?.slice(0, 10);
-    if (type === "inRange")
-      return [subject, `${from} through ${condition.dateTo?.slice(0, 10)}`];
+    const from = condition.dateFrom.slice(0, 10);
+    if (type === "inRange" && typeof condition.dateTo === "string")
+      return [subject, `${from} through ${condition.dateTo.slice(0, 10)}`];
     if (Object.hasOwn(dateOperators, type))
       return [subject, `${dateOperators[type]} ${from}`];
   }
   if (
     filterType === "number" &&
-    (type === "inRange" || Object.hasOwn(comparisons, type))
+    typeof filter === "number" &&
+    ((type === "inRange" && typeof filterTo === "number") ||
+      Object.hasOwn(comparisons, type))
   ) {
     const value =
       type === "inRange"
@@ -95,11 +103,7 @@ function describeCondition(
         : `${comparisons[type]} ${filter}`;
     if (field === "rating" || field === "bpm") {
       // Ratings are stored as integers. Keep fractional thresholds explicit.
-      if (
-        field === "rating" &&
-        typeof filter === "number" &&
-        Number.isInteger(filter)
-      ) {
+      if (field === "rating" && Number.isInteger(filter)) {
         if (type === "greaterThan") return ["", `${filter + 1}+ stars`];
         if (type === "greaterThanOrEqual") return ["", `${filter}+ stars`];
       }
@@ -113,7 +117,7 @@ function describeCondition(
     }
     return [name, value];
   }
-  return [name, "(unsupported filter)"];
+  return unsupported;
 }
 
 function describeFilter(field: string, model: unknown) {
@@ -121,7 +125,12 @@ function describeFilter(field: string, model: unknown) {
     operator?: string;
     conditions?: Condition[];
   };
-  const conditions = filter?.conditions ?? [filter ?? {}];
+  const conditions = Array.isArray(filter?.conditions)
+    ? filter.conditions
+    : [filter];
+  const or =
+    typeof filter?.operator === "string" &&
+    filter.operator.toUpperCase() === "OR";
   let previousSubject = "";
   return conditions
     .map((condition) => {
@@ -130,7 +139,7 @@ function describeFilter(field: string, model: unknown) {
       previousSubject = subject;
       return subject && !repeat ? `${subject} ${predicate}` : predicate;
     })
-    .join(filter?.operator?.toUpperCase() === "OR" ? " or " : " and ");
+    .join(or ? " or " : " and ");
 }
 
 function describeSort({ colId, sort }: SortModelItem) {

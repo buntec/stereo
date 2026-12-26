@@ -2303,6 +2303,22 @@ test("view summaries describe the grid operators and column names", () => {
   ).toBe("Release is blank · Spotify ID (unsupported filter)");
 });
 
+test("incomplete saved filters keep their labels without showing missing values", () => {
+  expect(
+    describeView({
+      filter_model: {
+        title: { filterType: "text", type: "contains" },
+        bpm: { filterType: "number", type: "inRange", filter: 120 },
+        release_date: { filterType: "date", type: "equals" },
+        genre: { conditions: [null] },
+      },
+      sort_model: [],
+    }),
+  ).toBe(
+    "Title (unsupported filter) · BPM (unsupported filter) · Release (unsupported filter) · Genre (unsupported filter) · unsorted",
+  );
+});
+
 test("saved views use readable labels even for fields outside the collection grid", () => {
   expect(
     describeView({
