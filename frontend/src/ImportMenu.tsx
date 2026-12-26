@@ -4,6 +4,7 @@ import { Download } from "lucide-react";
 import ImportDialog from "./ImportDialog.tsx";
 import ImportJsonDialog from "./ImportJsonDialog.tsx";
 import YouTubePlaylistImportDialog from "./YouTubePlaylistImportDialog.tsx";
+import YouTubeVideoImportDialog from "./YouTubeVideoImportDialog.tsx";
 import type { ImportSource } from "./ImportDialog.tsx";
 import type { ICollection, ITrack, RequestReply } from "./Types.tsx";
 
@@ -18,6 +19,8 @@ type ImportMenuProps = {
   repoCollections: ICollection[];
   requestReply: RequestReply;
   onYouTubeImport: (name: string, tracks: ITrack[]) => void;
+  collection?: string;
+  onAddVideo: (track: ITrack, collection: string) => void;
   /** Imports a JSON file of exported tracks into the open collection; see `ImportJsonDialog`. */
   onJsonImport: (data: unknown, keepUserData: boolean) => Promise<void>;
   isConnected: boolean;
@@ -34,6 +37,8 @@ export default function ImportMenu({
   repoCollections,
   requestReply,
   onYouTubeImport,
+  collection,
+  onAddVideo,
   onJsonImport,
   isConnected,
   isIconOnly = false,
@@ -41,6 +46,9 @@ export default function ImportMenu({
   const [collectionOpen, setCollectionOpen] = useState(false);
   const [source, setSource] = useState<ImportSource>("path");
   const [youtubeOpen, setYoutubeOpen] = useState(false);
+  const [videoCollection, setVideoCollection] = useState<string>();
+  if (videoCollection && videoCollection !== collection)
+    setVideoCollection(undefined);
   const [jsonOpen, setJsonOpen] = useState(false);
 
   const openCollectionImport = (src: ImportSource) => {
@@ -76,6 +84,11 @@ export default function ImportMenu({
             onClick: () => setJsonOpen(true),
           },
           {
+            label: "YouTube video",
+            isDisabled: !collection || !isConnected,
+            onClick: () => setVideoCollection(collection),
+          },
+          {
             label: "YouTube playlist",
             onClick: () => setYoutubeOpen(true),
           },
@@ -101,6 +114,14 @@ export default function ImportMenu({
         onImport={onJsonImport}
         isConnected={isConnected}
       />
+      {videoCollection && (
+        <YouTubeVideoImportDialog
+          collection={videoCollection}
+          requestReply={requestReply}
+          onAdd={(track) => onAddVideo(track, videoCollection)}
+          onClose={() => setVideoCollection(undefined)}
+        />
+      )}
       <YouTubePlaylistImportDialog
         showTrigger={false}
         open={youtubeOpen}

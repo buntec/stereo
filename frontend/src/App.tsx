@@ -876,6 +876,7 @@ const reducer = (state: State, action: Action): State => {
     case "check-spotify-id-reply":
     case "spotify-playlist-info":
     case "youtube-playlist-info":
+    case "youtube-video-info":
     case "youtube-videos":
     case "clone-repo-reply":
     case "set-git-remote-reply":
@@ -3187,6 +3188,15 @@ function App() {
       )}
       requestReply={requestReply}
       onYouTubeImport={importYouTubePlaylist}
+      collection={openCollectionPath}
+      onAddVideo={(track, collection) =>
+        sendMsg({
+          type: "add-tracks",
+          tracks: [track],
+          collection,
+          overwrite_existing: false,
+        })
+      }
       onJsonImport={importJson}
       isConnected={backendReady}
     />

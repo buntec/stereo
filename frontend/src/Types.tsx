@@ -300,7 +300,12 @@ export type ClientMsg =
       sortModel: unknown;
       filterModel: unknown;
     }
-  | { type: "add-tracks"; tracks: ITrack[]; overwrite_existing: boolean }
+  | {
+      type: "add-tracks";
+      tracks: ITrack[];
+      overwrite_existing: boolean;
+      collection?: string;
+    }
   | {
       type: "search";
       query: string;
@@ -354,6 +359,12 @@ export type ClientMsg =
     }
   | { type: "get-spotify-playlist-info"; id?: number; url: string }
   | { type: "get-youtube-playlist"; id?: number; url: string }
+  | {
+      type: "lookup-youtube-video";
+      id?: number;
+      input: string;
+      collection: string;
+    }
   /** Videos to pick a track's video from; a YouTube video link gives just that video. */
   | { type: "search-youtube-videos"; id?: number; query: string }
   | {
@@ -554,6 +565,13 @@ export type ServerMsg =
       type: "spotify-playlist-info";
       id: number;
       name: string | null;
+    }
+  | {
+      type: "youtube-video-info";
+      id: number;
+      title: string;
+      channel: string;
+      track: ITrack;
     }
   | {
       type: "youtube-playlist-info";

@@ -1667,6 +1667,51 @@ async fn handle_msg(state: &mut SessionState, ctx: &Ctx<'_>, msg: MsgClient) -> 
             });
         }
 
+        MsgClient::LookupYouTubeVideo {
+            id,
+            input,
+            collection,
+        } => {
+            let yt_id = match scraper::youtube_import_id(&input) {
+                Ok(id) => id,
+                Err(message) => {
+                    reply_error(tx, id, message).await;
+                    return Ok(());
+                }
+            };
+            let Some(pool) = state
+                .pool()
+                .filter(|_| is_open_collection(state, &collection))
+            else {
+                reply_error(tx, id, "The collection is no longer open.").await;
+                return Ok(());
+            };
+            if db::track_exists(pool, &yt_id).await? {
+                reply_error(tx, id, "This video is already in the collection.").await;
+                return Ok(());
+            }
+            let client = Arc::clone(client);
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                match scraper::lookup_youtube_video(client, yt_id).await {
+                    Ok((track, title, channel)) => {
+                        let _ = tx
+                            .send(MsgServer::YouTubeVideoInfo {
+                                id,
+                                title,
+                                channel,
+                                track,
+                            })
+                            .await;
+                    }
+                    Err(error) => {
+                        tracing::warn!("YouTube video lookup failed: {error:#}");
+                        reply_error(&tx, id, "Could not load this YouTube video. Check the link and that the video is public.").await;
+                    }
+                }
+            });
+        }
+
         MsgClient::GetYouTubePlaylist { id, url } => {
             let client = Arc::clone(client);
             let tx = tx.clone();
@@ -3028,11 +3073,23 @@ async fn handle_msg(state: &mut SessionState, ctx: &Ctx<'_>, msg: MsgClient) -> 
 
         MsgClient::AddTracks {
             tracks,
+            collection,
             overwrite_existing,
         } => {
+            if let Some(path) = collection {
+                anyhow::ensure!(
+                    is_open_collection(state, &path),
+                    "Cannot add tracks: {} is no longer the open collection",
+                    utils::collection_label(&path)
+                );
+            }
             let _repo_guard = lock_current_repo(state).await;
             if let Some(pool) = state.pool() {
-                db::insert_tracks(pool, &tracks, !overwrite_existing).await?;
+                let added = db::insert_tracks(pool, &tracks, !overwrite_existing).await?;
+                if added == 0 && tracks.len() == 1 {
+                    notify(tx, "This video is already in the collection.", "info").await;
+                    return Ok(());
+                }
                 let _ = tx.send(MsgServer::ReloadTracks {}).await;
                 update_collection_info(state, tx).await;
                 schedule_collection_sync(state, tx).await;
@@ -3983,6 +4040,70 @@ mod tests {
         b.rate(5).await;
         assert_eq!(rating(&new).await, Some(5));
         assert!(!old.exists());
+    }
+
+    #[tokio::test]
+    async fn video_import_rejects_duplicates_and_stale_collections() {
+        let home = tempfile::tempdir().unwrap();
+        let (repo, port) = start_backend(home.path(), &["c", "d"]).await;
+        let path = repo.join("c.db");
+        let pool = db::open_pool(&path).await.unwrap();
+        let mut client = Client::connect(port).await;
+        client.open(&repo, &path).await;
+
+        let track = json!({"yt_id":"a1B-cD_eFgh", "title":"Original", "artists":["Artist"]});
+        let mut add = json!({
+            "type": "add-tracks", "collection": path, "tracks": [track], "overwrite_existing": false
+        });
+        client.send(add.clone()).await;
+        client
+            .expect("added", |m| m["type"] == "reload-tracks")
+            .await;
+        client
+            .send(json!({
+                "type": "lookup-youtube-video", "id": 2, "collection": path,
+                "input": "https://music.youtube.com/watch?v=a1B-cD_eFgh&list=PL123"
+            }))
+            .await;
+        client
+            .expect("duplicate", |m| {
+                m["type"] == "error-reply"
+                    && m["id"] == 2
+                    && m["message"] == "This video is already in the collection."
+            })
+            .await;
+
+        // A duplicate added by another session during review must also survive.
+        add["tracks"][0]["title"] = json!("Replacement");
+        client.send(add.clone()).await;
+        client
+            .expect("skipped", |m| {
+                m["type"] == "notification"
+                    && m["message"] == "This video is already in the collection."
+            })
+            .await;
+        assert_eq!(
+            db::get_track(&pool, "a1B-cD_eFgh")
+                .await
+                .unwrap()
+                .unwrap()
+                .title,
+            "Original"
+        );
+
+        add["collection"] = json!(repo.join("d.db"));
+        add["tracks"][0]["yt_id"] = json!("anotherID01");
+        client.send(add).await;
+        client
+            .expect("stale collection", |m| {
+                m["type"] == "notification"
+                    && m["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("no longer the open collection"))
+            })
+            .await;
+        assert!(!db::track_exists(&pool, "anotherID01").await.unwrap());
+        pool.close().await;
     }
 
     #[tokio::test]

@@ -5167,6 +5167,159 @@ test("the current view exports to a JSON file, optionally with user data", async
   ).toHaveAttribute("href", "/collection-download/fixture");
 });
 
+test.describe("YouTube video import", () => {
+  const video = {
+    type: "youtube-video-info",
+    title: "K-Lone - Yelli (Luna Remix) [Official Video]",
+    channel: "Club Records",
+    track: {
+      yt_id: "a1B-cD_eFgh",
+      title: "Yelli",
+      artists: ["K-Lone"],
+      mix_name: "Luna Remix",
+    },
+  };
+
+  async function openImport(page: Page) {
+    const { messages, send, collection } = await openApp(page);
+    const dialog = page.getByRole("dialog", { name: "Import YouTube video" });
+    const review = page.getByRole("dialog", { name: "Review track" });
+    const input = dialog.getByRole("textbox", { name: "Video URL or ID" });
+    const lookups = () =>
+      messages.filter((m) => m.type === "lookup-youtube-video");
+    const adds = () => messages.filter((m) => m.type === "add-tracks");
+    const open = async () => {
+      await page.getByRole("button", { name: "Import tracks" }).click();
+      await page.getByRole("menuitem", { name: "YouTube video" }).click();
+      await expect(input).toHaveValue("");
+    };
+    const lookup = async (value: string) => {
+      const index = lookups().length;
+      await input.fill(value);
+      await dialog.getByRole("button", { name: "Look up video" }).click();
+      await expect
+        .poll(() => lookups()[index])
+        .toEqual({
+          type: "lookup-youtube-video",
+          id: expect.any(Number),
+          input: value.trim(),
+          collection: collection.path,
+        });
+      return lookups()[index].id;
+    };
+    await open();
+    return { dialog, review, input, lookup, open, send, adds, collection };
+  }
+
+  test("reviews enriched metadata and adds only the confirmed edits", async ({
+    page,
+  }) => {
+    const { review, lookup, send, adds, collection } = await openImport(page);
+    const id = await lookup(
+      "https://music.youtube.com/watch?list=PL123&v=a1B-cD_eFgh",
+    );
+    const track = {
+      ...video.track,
+      bpm: 128,
+      label: "Example Label",
+      bp_id: 123,
+    };
+    send({ ...video, id, track });
+    await expect(review.getByText(video.title)).toBeVisible();
+    await expect(review.getByText(/Club Records/)).toBeVisible();
+    await expect(review.getByLabel("YouTube video ID")).not.toBeEditable();
+    await expect(review.getByLabel("Artists")).toHaveValue("K-Lone");
+    await expect(review.getByLabel("Label", { exact: true })).toHaveValue(
+      track.label,
+    );
+    await review.getByLabel("Title").fill("Corrected title");
+    await review.getByLabel("Mix name").fill("Luna Bootleg");
+    expect(adds()).toEqual([]);
+    await review.getByRole("button", { name: "Add track" }).click();
+    await expect(review).toHaveCount(0);
+    await expect.poll(adds).toEqual([
+      {
+        type: "add-tracks",
+        collection: collection.path,
+        overwrite_existing: false,
+        tracks: [
+          { ...track, title: "Corrected title", mix_name: "Luna Bootleg" },
+        ],
+      },
+    ]);
+  });
+
+  for (const [reason, value, message] of [
+    [
+      "invalid input",
+      "not a video",
+      "Enter a YouTube or YouTube Music video URL or an 11-character video ID.",
+    ],
+    [
+      "playlist link",
+      "https://youtube.com/playlist?list=PL123",
+      "For a playlist, choose YouTube playlist in the Import menu.",
+    ],
+    [
+      "duplicate video",
+      video.track.yt_id,
+      "This video is already in the collection.",
+    ],
+    [
+      "unavailable video",
+      "https://youtu.be/a1B-cD_eFgh",
+      "Could not load this YouTube video.",
+    ],
+  ]) {
+    test(`shows an inline error for ${reason}`, async ({ page }) => {
+      const { dialog, input, lookup, send, adds } = await openImport(page);
+      send({ type: "error-reply", id: await lookup(value), message });
+      await expect(dialog.getByText(message).first()).toBeVisible();
+      await input.fill("new input");
+      await expect(dialog.getByText(message)).toHaveCount(0);
+      expect(adds()).toEqual([]);
+    });
+  }
+
+  test("reviews a bare ID without a catalog match and cancels without adding", async ({
+    page,
+  }) => {
+    const { review, lookup, send, adds } = await openImport(page);
+    send({ ...video, id: await lookup(video.track.yt_id) });
+    await expect(review.getByLabel("Title")).toHaveValue("Yelli");
+    await expect(review.getByLabel("Mix name")).toHaveValue("Luna Remix");
+    await expect(review.getByLabel("Label", { exact: true })).toHaveValue("");
+    await review.getByRole("button", { name: "Cancel" }).click();
+    await expect(review).toHaveCount(0);
+    expect(adds()).toEqual([]);
+  });
+
+  test("ignores closed and superseded lookups and drops review on a collection change", async ({
+    page,
+  }) => {
+    const { dialog, review, lookup, send, open, adds } = await openImport(page);
+    const closed = await lookup("oldVideo001");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await open();
+    const stale = await lookup("oldVideo002");
+    const id = await lookup(video.track.yt_id);
+    send([
+      { ...video, id: closed },
+      { ...video, id: stale },
+      { type: "error-reply", id, message: "Try again" },
+    ]);
+    await expect(dialog.getByText("Try again").first()).toBeVisible();
+    send({ ...video, id: await lookup(video.track.yt_id) });
+    await expect(review).toBeVisible();
+    send({
+      type: "collection-info",
+      collection: { path: "/audit/renamed.db", size: 12 },
+    });
+    await expect(review).toHaveCount(0);
+    expect(adds()).toEqual([]);
+  });
+});
+
 test("a JSON file of tracks imports into the open collection", async ({
   page,
 }) => {

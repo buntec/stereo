@@ -264,6 +264,13 @@ pub enum MsgServer {
         tracks: Vec<Track>,
         error_message: Option<String>,
     },
+    #[serde(rename = "youtube-video-info")]
+    YouTubeVideoInfo {
+        id: i64,
+        title: String,
+        channel: String,
+        track: Track,
+    },
     /// Reply to `SearchYouTubeVideos`.
     #[serde(rename = "youtube-videos")]
     YouTubeVideos {
@@ -589,6 +596,8 @@ pub enum MsgClient {
     },
     AddTracks {
         tracks: Vec<Track>,
+        /// If supplied, only add to this collection.
+        collection: Option<String>,
         #[serde(default)]
         overwrite_existing: bool,
     },
@@ -783,6 +792,12 @@ pub enum MsgClient {
         id: i64,
         url: String,
     },
+    #[serde(rename = "lookup-youtube-video")]
+    LookupYouTubeVideo {
+        id: i64,
+        input: String,
+        collection: String,
+    },
     #[serde(rename = "get-youtube-playlist")]
     GetYouTubePlaylist {
         id: i64,
@@ -938,6 +953,7 @@ impl MsgClient {
             | Self::DisconnectBeatportSession { id }
             | Self::GetSpotifyPlaylistInfo { id, .. }
             | Self::GetYouTubePlaylist { id, .. }
+            | Self::LookupYouTubeVideo { id, .. }
             | Self::SearchYouTubeVideos { id, .. }
             | Self::CloneRepo { id, .. }
             | Self::SetGitRemote { id, .. }

@@ -74,6 +74,26 @@
   Search results stream back to the client incrementally via
   `MsgServer::SearchResult`/`SearchComplete` over an mpsc channel, not as one batch response.
 
+## Importing one YouTube video
+
+`lookup-youtube-video` accepts a video URL or an 11-character ID. A watch link
+with a playlist still selects the video. The session checks the open collection
+for that ID before spawning the lookup. YouTube oEmbed supplies the upload title
+and channel directly, including for long videos excluded from search. It supplies
+no duration, so the track's length stays empty.
+
+`youtube_track` removes presentation tags, keeps the mix name and takes the
+artist from the title when present. On a Topic channel the channel gives the
+artist. The lookup uses the same catalog searches as **Fill missing metadata**,
+with an extra check that the normalized title, artists and mix each agree.
+If no candidate qualifies or the searches fail or time out, the draft keeps
+the YouTube metadata.
+
+`YouTubeVideoImportDialog` shows the original upload alongside the editable
+draft. Only **Add track** sends `add-tracks`, with the original collection path
+and overwriting disabled. The server checks the path again and skips duplicates
+at insertion in case another session added the video during review.
+
 ## Provider integrations
 
 - **`apple_music.rs`** — Apple Music search through Apple's public iTunes Search API (JSON, no

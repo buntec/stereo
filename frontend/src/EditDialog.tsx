@@ -29,6 +29,8 @@ type EditTrackDialogProps = {
   resetValue: () => void;
   commit: () => void;
   requestReply: RequestReply;
+  /** Original upload for comparison when reviewing a single video import. */
+  sourceVideo?: { title: string; channel: string };
   // Open state, when the parent opens the dialog itself (e.g. from a menu). Without it
   // the dialog renders its own edit button. The parent resets the value when opening.
   isOpen?: boolean;
@@ -42,6 +44,7 @@ export function EditTrackDialog({
   resetValue,
   commit,
   requestReply,
+  sourceVideo,
   isOpen,
   onOpenChange,
 }: EditTrackDialogProps) {
@@ -125,25 +128,34 @@ export function EditTrackDialog({
         <Layout
           header={
             <DialogHeader
-              title="Edit track"
+              title={sourceVideo ? "Review track" : "Edit track"}
               onOpenChange={closeDialog}
               endContent={
-                <Tooltip content="From Beatport, Traxsource and Volumo">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    icon={<MagicWandIcon />}
-                    label="Fill missing metadata"
-                    isLoading={isFixingUp}
-                    onClick={fixup}
-                  />
-                </Tooltip>
+                !sourceVideo && (
+                  <Tooltip content="From Beatport, Traxsource and Volumo">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      icon={<MagicWandIcon />}
+                      label="Fill missing metadata"
+                      isLoading={isFixingUp}
+                      onClick={fixup}
+                    />
+                  </Tooltip>
+                )
               }
             />
           }
           content={
             <LayoutContent>
               <FormLayout>
+                {sourceVideo && (
+                  <Banner
+                    status="info"
+                    title={sourceVideo.title}
+                    description={`YouTube channel · ${sourceVideo.channel}`}
+                  />
+                )}
                 {isValid === false && (
                   <Banner status="error" title="Check track details" />
                 )}
@@ -156,6 +168,7 @@ export function EditTrackDialog({
                   <StackItem size="fill">
                     <TextInput
                       label="YouTube video ID"
+                      isReadOnly={!!sourceVideo}
                       isRequired
                       status={
                         !value.yt_id.trim()
@@ -194,6 +207,16 @@ export function EditTrackDialog({
                     })
                   }
                 />
+
+                {sourceVideo && (
+                  <TextInput
+                    label="Mix name"
+                    value={value.mix_name ?? ""}
+                    onChange={(mix_name) =>
+                      setValue({ ...value, mix_name: mix_name || undefined })
+                    }
+                  />
+                )}
 
                 {freeformDate ? (
                   <TextInput
@@ -313,7 +336,7 @@ export function EditTrackDialog({
                   }}
                 />
                 <Button
-                  label="Save"
+                  label={sourceVideo ? "Add track" : "Save"}
                   variant="primary"
                   isDisabled={
                     !isValid || !value.title.trim() || !value.yt_id.trim()

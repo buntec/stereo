@@ -224,7 +224,7 @@ fn credit_parts(credit: &str) -> Vec<Range<usize>> {
 /// separators itself ("Above & Beyond" is `above-beyond`, while "HUGEL & SOLTO (FR)" is `hugel`).
 /// Later names can't be told apart this way; `AMTrack::regroup_artist` rejoins those an artist
 /// search names.
-fn split_artists(credit: &str, primary: Option<&str>) -> Vec<String> {
+pub(crate) fn split_artists(credit: &str, primary: Option<&str>) -> Vec<String> {
     let parts = credit_parts(credit);
     if parts.is_empty() {
         return vec![];
@@ -283,7 +283,7 @@ fn artist_slug(url: &str) -> Option<String> {
 /// Splits a trailing bracketed version off a title, keeping its case: "Song [Extended Mix]" ->
 /// ("Song", "Extended Mix"), and nested ones whole: "Song [A Remix [B Respray]]" -> ("Song",
 /// "A Remix [B Respray]"). A trailing group that isn't a version (e.g. "(Bam Bam)") stays put.
-fn split_mix(title: &str) -> (String, Option<String>) {
+pub(crate) fn split_mix(title: &str) -> (String, Option<String>) {
     let Some(start) = trailing_group_start(title) else {
         return (title.to_string(), None);
     };
