@@ -2085,10 +2085,28 @@ fn ends_in_mix_keyword(segment: &str) -> bool {
 fn youtube_mix(name: &str, topic: bool) -> (String, Option<String>) {
     // A label often follows the version, e.g. "Song (Luna Remix) [Label]"
     // or "Song (Luna Remix) | Label". Only discard it if a version was found.
-    let mut prefix = name
-        .split_once(" | ")
-        .map_or(name, |(before, _)| before)
-        .trim_end();
+    let mut parts = name.split(" | ");
+    let mut prefix = parts.next().unwrap().trim_end();
+    // A promoter can also put the actual version after the pipe, even
+    // when the first part names the original mix.
+    for part in parts {
+        let part = part.trim();
+        let version = if apple_music::trailing_group_start(part) == Some(0) {
+            part[1..part.len() - 1].trim()
+        } else {
+            part
+        };
+        if ends_in_mix_keyword(version) {
+            return (
+                crate::utils::strip_generic_mix_suffix(prefix),
+                Some(version.to_owned()),
+            );
+        }
+        if extract_mix_tag(part).is_some() {
+            // Keep ambiguous version information rather than guessing a label.
+            return (name.to_owned(), None);
+        }
+    }
     while let Some(start) = apple_music::trailing_group_start(prefix) {
         let (mut title, mix) = apple_music::split_mix(prefix);
         if mix.is_some() {
@@ -6158,6 +6176,25 @@ mod remix_match_tests {
         let mut remix = bp_track("Track feat. Singer (Luna Remix)", "Original Mix");
         remix.artists = vec!["Artist".into(), "Singer".into()];
         assert!(!same_recording(&track, &RawTrack::Bp(remix)));
+    }
+
+    #[test]
+    fn video_import_preserves_versions_after_a_pipe() {
+        for suffix in ["Luna Bootleg", "Luna Remix", "Luna Edit"] {
+            let track = youtube_track(&video_from(
+                &format!("Aquarius Heaven - Just Like Magic (Original Mix) | {suffix}"),
+                "Label",
+            ));
+            assert_eq!(track.title, "Just Like Magic");
+            assert_eq!(track.mix_name.as_deref(), Some(suffix));
+            assert!(!same_recording(
+                &track,
+                &RawTrack::Bp(bp_track("Just Like Magic", "Original Mix"))
+            ));
+        }
+        let track = youtube_track(&video_from("Artist - Track | [Luna Edit] | Label", "Label"));
+        assert_eq!(track.title, "Track");
+        assert_eq!(track.mix_name.as_deref(), Some("Luna Edit"));
     }
 
     #[test]
