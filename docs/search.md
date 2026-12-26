@@ -18,10 +18,12 @@
   YouTube may refuse a network's IPv6 address (403 or 429) while its IPv4 address works, so
   refused searches are retried over IPv4, which is then preferred for an hour
   (`with_ipv4_fallback`). If the refusal persists, uncached lookups fail without contacting
-  YouTube for five minutes or until YouTube answers again. The health check always asks
-  YouTube directly via `yt_search_simple` and can end the pause early. `MatchFailures` counts
-  failed track lookups and reports them in one warning. After `YT_MAX_FAILURES` in a row the
-  search stops, since no source's tracks can be shown without YouTube.
+  YouTube for five minutes from the last refusal, even after a network change. Only a successful
+  request started after that refusal can end the pause early. **Health check** always asks
+  YouTube directly via `yt_search_simple`, so running it after switching networks can resume
+  searches. `MatchFailures` counts failed track lookups and reports them in one warning. After
+  `YT_MAX_FAILURES` in a row the search stops, since no source's tracks can be shown without
+  YouTube.
 
   Label and artist searches, and latest releases, fetch each source's catalog for the name
   instead of searching text: `Credit` and `pick_credit` resolve the name to the source's label

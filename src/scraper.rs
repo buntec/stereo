@@ -2257,9 +2257,8 @@ impl std::fmt::Display for YtSearchRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "YouTube is refusing searches from your network (HTTP {}), most likely as suspected \
-             automated queries. New lookups are paused for up to {} minutes. Cached results \
-             are still available.",
+            "YouTube is refusing searches from your network (HTTP {}), likely because it suspects \
+             automated queries — try again in {} minutes or switch networks and run “Health check”",
             self.0.as_u16(),
             YT_REFUSAL_PAUSE.as_secs() / 60
         )
@@ -2276,7 +2275,7 @@ const YT_SEARCH_INTERVAL: Duration = Duration::from_millis(300);
 /// How long to pause after a refusal. Further requests may prolong the block.
 const YT_REFUSAL_PAUSE: Duration = Duration::from_secs(5 * 60);
 
-/// YouTube's last refusal, if none of its answers came after it.
+/// YouTube's last refusal, unless it answered a request started after that refusal.
 struct YtRefusal(Mutex<Option<(Instant, wreq::StatusCode)>>);
 
 impl YtRefusal {
@@ -2290,12 +2289,18 @@ impl YtRefusal {
         }
     }
 
-    fn record<T>(&self, now: Instant, result: &anyhow::Result<T>) {
+    fn record<T>(&self, started: Instant, received: Instant, result: &anyhow::Result<T>) {
+        let mut refusal = self.0.lock().unwrap();
         match result {
-            Ok(_) => *self.0.lock().unwrap() = None,
+            Ok(_) => {
+                // A response already in flight when the block began can't confirm recovery.
+                if refusal.is_some_and(|(at, _)| at < started) {
+                    *refusal = None;
+                }
+            }
             Err(e) => {
                 if let Some(YtSearchRefused(status)) = e.downcast_ref() {
-                    *self.0.lock().unwrap() = Some((now, *status));
+                    *refusal = Some((received, *status));
                 }
             }
         }
@@ -2494,11 +2499,12 @@ pub async fn yt_search_simple(
             "query": query,
         });
 
+        let started = Instant::now();
         let data = with_ipv4_fallback(&YT_PREFER_IPV4_UNTIL, |ipv4| {
             yt_search_request(client, &body, ipv4)
         })
         .await;
-        YT_SEARCHES.refusal.record(Instant::now(), &data);
+        YT_SEARCHES.refusal.record(started, Instant::now(), &data);
         let data = match data {
             Ok(data) => data,
             // The address is refused, whatever the client.
@@ -6066,22 +6072,34 @@ mod youtube_failure_tests {
     }
 
     #[test]
-    fn a_refusal_pauses_searches_until_it_expires_or_youtube_answers() {
+    fn a_refusal_pauses_searches_from_the_time_it_arrives() {
         let refusal = YtRefusal(Mutex::new(None));
         let now = Instant::now();
         assert!(refusal.check(now).is_ok());
-        refusal.record::<()>(now, &Err(anyhow::anyhow!("no route")));
+        refusal.record::<()>(now, now, &Err(anyhow::anyhow!("no route")));
         assert!(refusal.check(now).is_ok());
 
-        refusal.record::<()>(now, &Err(refused()));
-        assert!(refusal.check(now).is_err());
+        let received = now + Duration::from_secs(1);
+        refusal.record::<()>(now, received, &Err(refused()));
+        assert!(refusal.check(received).is_err());
         // Other failures say nothing about the refusal.
-        refusal.record::<()>(now, &Err(anyhow::anyhow!("no route")));
-        assert!(refusal.check(now).is_err());
-        assert!(refusal.check(now + YT_REFUSAL_PAUSE).is_ok());
+        refusal.record::<()>(received, received, &Err(anyhow::anyhow!("no route")));
+        assert!(refusal.check(now + YT_REFUSAL_PAUSE).is_err());
+        assert!(refusal.check(received + YT_REFUSAL_PAUSE).is_ok());
+    }
 
-        refusal.record(now, &Ok(()));
-        assert!(refusal.check(now).is_ok());
+    #[test]
+    fn only_a_request_started_after_a_refusal_can_end_the_pause() {
+        let refusal = YtRefusal(Mutex::new(None));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        refusal.record::<()>(at(300), at(500), &Err(refused()));
+        refusal.record(at(0), at(900), &Ok(()));
+        assert!(refusal.check(at(900)).unwrap_err().is::<YtSearchRefused>());
+
+        // A health check started during the pause can confirm recovery.
+        refusal.record(at(1000), at(1200), &Ok(()));
+        assert!(refusal.check(at(1200)).is_ok());
     }
 
     #[tokio::test(start_paused = true)]
@@ -6099,9 +6117,8 @@ mod youtube_failure_tests {
         let repeat = || searches.search("track", 5, async { panic!("duplicate lookup") });
         let (one, two) = tokio::join!(biased; first, repeat());
         assert_eq!(one.unwrap()[0].id, two.unwrap()[0].id);
-        searches
-            .refusal
-            .record::<()>(Instant::now(), &Err(refused()));
+        let now = Instant::now();
+        searches.refusal.record::<()>(now, now, &Err(refused()));
         assert_eq!(repeat().await.unwrap()[0].id, "first");
         let miss = searches
             .search("track", 20, async { panic!("paused") })
@@ -6128,9 +6145,10 @@ mod youtube_failure_tests {
         let searches = YtSearches::new();
         let start = tokio::time::Instant::now();
         let first = searches.search("first", 5, async {
+            let started = Instant::now();
             tokio::task::yield_now().await;
             let error = Err(refused());
-            searches.refusal.record(Instant::now(), &error);
+            searches.refusal.record(started, Instant::now(), &error);
             error
         });
         let queued = |q| searches.search(q, 5, async { panic!("queued request escaped") });
@@ -6181,6 +6199,9 @@ mod youtube_failure_tests {
             failures.take::<()>(Err(refused()));
         }
         assert!(failures.give_up());
-        assert!(failures.message().unwrap().contains("HTTP 403"));
+        let message = failures.message().unwrap();
+        assert!(message.contains("HTTP 403"));
+        assert!(message.contains("try again in 5 minutes"));
+        assert!(message.contains("run “Health check”"));
     }
 }
