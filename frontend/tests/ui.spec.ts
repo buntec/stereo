@@ -51,6 +51,8 @@ async function openApp(
     windowsPaths?: boolean;
     /** Further collections the repo has, by path, after the open one. */
     extraCollections?: string[];
+    /** Leave set-collection for this path for the test to answer. */
+    holdCollection?: string;
   } = {},
 ) {
   if (options.discoBall)
@@ -175,6 +177,7 @@ async function openApp(
           });
           break;
         case "set-collection":
+          if (message.path === options.holdCollection) break;
           send({
             type: "collection-info",
             id: message.id,
@@ -4322,7 +4325,10 @@ test("switching collections keeps manual filters and sorting", async ({
 test("opening another collection's playlist applies its view", async ({
   page,
 }) => {
-  const { send } = await openApp(page, { extraCollections: [otherCollection] });
+  const { send, collection, messages } = await openApp(page, {
+    extraCollections: [otherCollection],
+    holdCollection: otherCollection,
+  });
   const other = {
     ...warmup,
     id: "p2",
@@ -4337,6 +4343,29 @@ test("opening another collection's playlist applies its view", async ({
   await page.getByRole("menuitemradio", { name: /Warmup/ }).click();
   await page.getByRole("button", { name: "Warmup", exact: true }).click();
   await page.getByRole("menuitemradio", { name: /Evening/ }).click();
+  const selections = () => messages.filter((m) => m.type === "set-collection");
+  await expect.poll(() => selections().at(-1)?.path).toBe(otherCollection);
+  const id = selections().at(-1)!.id;
+  // A track edit refreshes the old collection before the selection reply.
+  send([
+    { type: "collection-info", collection },
+    { type: "notification", kind: "info", message: "Track updated" },
+  ]);
+  await expect(toastText(page, "Track updated")).toBeVisible();
+  await expect(collectionMenu(page)).toHaveText("Other");
+  send([
+    {
+      type: "collection-info",
+      id,
+      collection: { ...collection, path: otherCollection },
+    },
+    { type: "notification", kind: "info", message: "Other opened" },
+  ]);
+  await expect(toastText(page, "Other opened")).toBeVisible();
+  expect(selections().map((m) => m.path)).toEqual([
+    collection.path,
+    otherCollection,
+  ]);
   await expect(collectionMenu(page)).toHaveText("Other");
   await expect(
     page.getByRole("button", { name: "Evening", exact: true }),
@@ -4359,6 +4388,116 @@ for (const change of ["collections", "collection-info"] as const) {
     await expectDefaultView(page);
   });
 }
+
+for (const batched of [false, true]) {
+  test(`renaming the open collection keeps its playlist${batched ? " in a batch" : ""}`, async ({
+    page,
+  }) => {
+    const { send, collection } = await openWarmup(page);
+    const renamed = { ...collection, path: "/audit/Renamed.db" };
+    const info = { type: "collection-info", collection: renamed };
+    const updates = [
+      {
+        type: "collections",
+        collections: [{ ...collection, path: otherCollection }, renamed],
+      },
+      {
+        type: "playlists",
+        playlists: [{ ...warmup, collection: renamed.path }],
+      },
+    ];
+    if (batched) send([info, ...updates]);
+    else {
+      send(info);
+      await expect(collectionMenu(page)).toHaveText("Select collection");
+      send(updates);
+    }
+    await expect(collectionMenu(page)).toHaveText("Renamed");
+    await expect(
+      page.getByRole("button", { name: "Warmup", exact: true }),
+    ).toBeVisible();
+    await expectFilteredView(page);
+  });
+}
+
+test("switching after a playlist disappears keeps manual filters and sorting", async ({
+  page,
+}) => {
+  const { send } = await openApp(page, { extraCollections: [otherCollection] });
+  send({
+    type: "playlists",
+    playlists: [{ ...warmup, filter_model: {}, sort_model: [] }],
+  });
+  await page.getByRole("button", { name: "Playlists", exact: true }).click();
+  await page.getByRole("menuitemradio", { name: /Warmup/ }).click();
+  await expect(
+    page.getByRole("button", { name: "Warmup", exact: true }),
+  ).toBeVisible();
+  send({ type: "playlists", playlists: [] });
+  await expect(
+    page.getByRole("button", { name: "Playlists", exact: true }),
+  ).toBeVisible();
+  await titleColumn(page).getByText("Title", { exact: true }).click();
+  await filterAndSwitchCollection(page);
+  await expectFilteredView(page);
+});
+
+async function createCollection(page: Page, name: string) {
+  const app = await openWarmup(page);
+  await collectionMenu(page).click();
+  await page.getByRole("menuitem", { name: /New collection/ }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox").fill(name);
+  await dialog.getByRole("button", { name: "Create", exact: true }).click();
+  await expect
+    .poll(() =>
+      app.messages.some(
+        (m) => m.type === "create-collection" && m.name === name,
+      ),
+    )
+    .toBe(true);
+  return app;
+}
+
+test("a failed create keeps the active playlist and its view", async ({
+  page,
+}) => {
+  const { send } = await createCollection(page, "Other");
+  const message = "Cannot create collection — file already exists";
+  send({ type: "notification", kind: "error", message });
+  await expect(toastText(page, message)).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Warmup", exact: true }),
+  ).toBeVisible();
+  await expectFilteredView(page);
+});
+
+test("opening a newly created collection resets the playlist view", async ({
+  page,
+}) => {
+  const { send, collection, tracks } = await createCollection(page, "Fresh");
+  const fresh = { path: "/audit/Fresh.db", size: 0 };
+  send({ type: "collections", collections: [collection, fresh] });
+  await collectionMenu(page).click();
+  await expect(
+    page.getByRole("menuitemradio", { name: "Fresh" }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  // The mock uses collection.size to answer set-collection.
+  collection.size = 0;
+  send({ type: "collection-info", collection: fresh });
+  await expect(collectionMenu(page)).toHaveText("Fresh");
+  await expect(
+    page.getByRole("heading", { name: "Your collection is empty" }),
+  ).toBeVisible();
+  // The first tracks arrive and mount the grid.
+  collection.size = tracks.length;
+  send({
+    type: "collection-info",
+    collection: { ...fresh, size: tracks.length },
+  });
+  await expectDefaultView(page);
+});
 
 test("importing a collection leaves the open playlist", async ({ page }) => {
   const { messages, send } = await openWarmup(page);

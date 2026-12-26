@@ -737,7 +737,6 @@ export type Action =
   | { type: "set-import-keep-user-data"; keep: boolean }
   | { type: "consume-notifications"; ids: number[] }
   | { type: "dismiss-connection-closed-notification" }
-  | { type: "collection-is-valid" }
   | { type: "grid-refreshed" }
   | { type: "grid-purged" }
   | { type: "search-box-input"; input: string }
@@ -762,7 +761,7 @@ export type Action =
   | { type: "start-youtube-fixup"; id: number; name: string; total: number }
   | { type: "clear-youtube-fixup-result" }
   | { type: "cancel-youtube-fixup" }
-  | { type: "clear-playlists" }
+  | { type: "clear-repo-lists" }
   | {
       type: "start-playlist-sync";
       playlist_id: string;

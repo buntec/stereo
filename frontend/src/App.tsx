@@ -288,6 +288,7 @@ type State = {
 
   collection?: ICollection;
   collection_is_valid?: boolean;
+  collection_renamed_from?: string;
   collection_last_update?: number;
 
   current_id?: string;
@@ -592,9 +593,6 @@ const reducer = (state: State, action: Action): State => {
     case "set-import-keep-user-data":
       return { ...state, import_from_keep_user_data: action.keep };
 
-    case "collection-is-valid":
-      return { ...state, collection_is_valid: true };
-
     case "collection-info":
       if (action.error_message) {
         return {
@@ -602,6 +600,7 @@ const reducer = (state: State, action: Action): State => {
           collection: undefined,
           collection_stats: undefined,
           collection_is_valid: false,
+          collection_renamed_from: undefined,
           should_purge_grid: true,
           collection_last_update: Date.now(),
         };
@@ -609,6 +608,13 @@ const reducer = (state: State, action: Action): State => {
       return {
         ...state,
         collection: action.collection,
+        // Only a rename announces the new path before listing it. Record that
+        // here since both messages can arrive in one WebSocket batch.
+        collection_renamed_from:
+          action.collection &&
+          !state.collections?.some((c) => c.path === action.collection?.path)
+            ? state.collection?.path
+            : undefined,
         // Another collection's stats don't apply; its own follow this message, unless
         // computing them fails.
         collection_stats:
@@ -1027,8 +1033,13 @@ const reducer = (state: State, action: Action): State => {
       };
     }
 
-    case "clear-playlists":
-      return { ...state, dynamic_playlists: undefined, playlist_sync: {} };
+    case "clear-repo-lists":
+      return {
+        ...state,
+        collections: undefined,
+        dynamic_playlists: undefined,
+        playlist_sync: {},
+      };
 
     case "save-playlist-reply":
       return state;
@@ -1274,6 +1285,7 @@ function App() {
   );
   const [isGridDefaultView, setIsGridDefaultView] = useState(true);
 
+  const pendingCollection = useRef<{ path: string } | null>(null);
   const wsOnMessage = useCallback(
     (msg: ServerMsg | ServerMsg[]) => {
       // The audio cache's state lives in its own store (AudioCache.ts).
@@ -1283,6 +1295,14 @@ function App() {
           rememberWsToken(m.token);
           return;
         }
+        // A refresh or an earlier selection can arrive while the latest
+        // set-collection is in flight. Don't switch back to its old view.
+        if (
+          m.type === "collection-info" &&
+          pendingCollection.current &&
+          m.collection?.path !== pendingCollection.current.path
+        )
+          return;
         forgetMissingWaveforms(m);
         audioCache.handle(m);
         dispatch(m);
@@ -1614,59 +1634,13 @@ function App() {
     // would close the open collection and run another sync for nothing.
     if (activeRepo.current !== target) {
       activeRepo.current = target;
-      dispatch({ type: "clear-playlists" });
+      dispatch({ type: "clear-repo-lists" });
       const resume = lostRepo.current === target;
       lostRepo.current = null;
       sendMsg({ type: "set-repo", path: target, resume });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.repos]);
-
-  // Auto-select collection when list changes after a repo switch
-  useEffect(() => {
-    if (!state.collections || state.collections.length === 0) return;
-    const paths = state.collections.map((c) => c.path);
-    const target = paths.includes(settings.collectionPath)
-      ? settings.collectionPath
-      : state.collections[0].path;
-    if (target !== settings.collectionPath) {
-      leavePlaylist();
-      setSettings({ ...settings, collectionPath: target });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.collections]);
-
-  // Keep settings.collectionPath in sync when backend switches collection (e.g. after CreateCollection)
-  useEffect(() => {
-    if (
-      state.collection &&
-      state.collection_is_valid &&
-      state.collection.path !== settings.collectionPath
-    ) {
-      leavePlaylist();
-      setSettings({ ...settings, collectionPath: state.collection.path });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.collection, state.collection_is_valid]);
-
-  // Only send set-collection after a repo has been selected (state.collections defined), and
-  // only for a collection it has: the list changes before the selection does, e.g. when the
-  // selected collection was deleted.
-  useEffect(() => {
-    if (
-      settings.collectionPath &&
-      state.collections?.some((c) => c.path === settings.collectionPath)
-    ) {
-      requestReply(
-        { type: "set-collection", path: settings.collectionPath },
-        (msg) => {
-          if ("collection" in msg) {
-            dispatch({ type: "collection-is-valid" });
-          }
-        },
-      );
-    }
-  }, [settings.collectionPath, state.collections, requestReply]);
 
   const playingResultId = currentResultId(state);
   useEffect(() => {
@@ -2725,7 +2699,10 @@ function App() {
   function leavePlaylist() {
     if (activePlaylistId === undefined) return;
     setActivePlaylistId(undefined);
-    resetFiltersAndSort();
+    // A repo switch unloads playlists, but a loaded list can also tell us
+    // that another session deleted the playlist before this switch.
+    if (state.dynamic_playlists === undefined || activePlaylist)
+      resetFiltersAndSort();
   }
 
   // An import can finish after the user has changed the active playlist.
@@ -2733,6 +2710,54 @@ function App() {
   useEffect(() => {
     leavePlaylistRef.current = leavePlaylist;
   });
+
+  // Auto-select collection when list changes after a repo switch
+  useEffect(() => {
+    if (!state.collections || state.collections.length === 0) return;
+    // The collection-info effect follows a rename, even if the renamed
+    // collection isn't first in the updated list.
+    if (state.collection_renamed_from === settings.collectionPath) return;
+    const paths = state.collections.map((c) => c.path);
+    const target = paths.includes(settings.collectionPath)
+      ? settings.collectionPath
+      : state.collections[0].path;
+    if (target !== settings.collectionPath) {
+      leavePlaylist();
+      setSettings({ ...settings, collectionPath: target });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.collections]);
+
+  // Keep settings.collectionPath in sync when backend switches collection (e.g. after CreateCollection)
+  useEffect(() => {
+    if (
+      state.collection &&
+      state.collection_is_valid &&
+      state.collection.path !== settings.collectionPath
+    ) {
+      if (state.collection_renamed_from !== settings.collectionPath)
+        leavePlaylist();
+      setSettings({ ...settings, collectionPath: state.collection.path });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.collection, state.collection_is_valid]);
+
+  // Wait for the repo to list this path. Refreshing the list alone mustn't
+  // reopen the old collection just before a create/import opens the new one.
+  const listedPath = state.collections?.find(
+    (c) => c.path === settings.collectionPath,
+  )?.path;
+  useEffect(() => {
+    if (!listedPath) return;
+    const selection = { path: listedPath };
+    pendingCollection.current = selection;
+    // WebSocket resolves callbacks before dispatching the reply, including
+    // errors. An earlier request mustn't clear a newer selection.
+    requestReply({ type: "set-collection", path: listedPath }, () => {
+      if (pendingCollection.current === selection)
+        pendingCollection.current = null;
+    });
+  }, [listedPath, requestReply]);
 
   const currentView = useMemo(
     () => ({
@@ -3364,10 +3389,9 @@ function App() {
                     leavePlaylist();
                     setSettings({ ...settings, collectionPath: path });
                   }}
-                  onCreate={(name) => {
-                    leavePlaylist();
-                    sendMsg({ type: "create-collection", name });
-                  }}
+                  onCreate={(name) =>
+                    sendMsg({ type: "create-collection", name })
+                  }
                   onImport={(repo, name, data) =>
                     new Promise<void>((resolve, reject) =>
                       requestReply(
@@ -3424,7 +3448,7 @@ function App() {
                   setRepoPath={(path) => {
                     setSettings({ ...settings, repoPath: path });
                     activeRepo.current = path;
-                    dispatch({ type: "clear-playlists" });
+                    dispatch({ type: "clear-repo-lists" });
                     sendMsg({ type: "set-repo", path });
                   }}
                   onClone={(url) => {
