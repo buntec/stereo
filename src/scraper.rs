@@ -2251,13 +2251,105 @@ impl std::fmt::Display for YtSearchRefused {
         write!(
             f,
             "YouTube is refusing searches from your network (HTTP {}), most likely as suspected \
-             automated queries; try again later or from another network",
-            self.0.as_u16()
+             automated queries; searches there are paused for up to {} minutes. If it persists, \
+             try later or from another network",
+            self.0.as_u16(),
+            YT_REFUSAL_PAUSE.as_secs() / 60
         )
     }
 }
 
 impl std::error::Error for YtSearchRefused {}
+
+/// Paces YouTube searches: a search needs one or two per candidate track, and YouTube refuses
+/// addresses that send too many.
+static YT_THROTTLE: LazyLock<Throttle> = LazyLock::new(|| Throttle::new(YT_SEARCH_INTERVAL));
+const YT_SEARCH_INTERVAL: Duration = Duration::from_millis(300);
+
+/// How long searches fail without asking YouTube after it refused one, since asking on may
+/// prolong the block.
+const YT_REFUSAL_PAUSE: Duration = Duration::from_secs(5 * 60);
+static YT_REFUSAL: YtRefusal = YtRefusal(Mutex::new(None));
+
+/// YouTube's last refusal, if none of its answers came after it.
+struct YtRefusal(Mutex<Option<(Instant, wreq::StatusCode)>>);
+
+impl YtRefusal {
+    /// Fails if YouTube refused a search less than [`YT_REFUSAL_PAUSE`] before `now`.
+    fn check(&self, now: Instant) -> Result<(), YtSearchRefused> {
+        match *self.0.lock().unwrap() {
+            Some((at, status)) if now.saturating_duration_since(at) < YT_REFUSAL_PAUSE => {
+                Err(YtSearchRefused(status))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn record<T>(&self, now: Instant, result: &anyhow::Result<T>) {
+        match result {
+            Ok(_) => *self.0.lock().unwrap() = None,
+            Err(e) => {
+                if let Some(YtSearchRefused(status)) = e.downcast_ref() {
+                    *self.0.lock().unwrap() = Some((now, *status));
+                }
+            }
+        }
+    }
+}
+
+/// Recent YouTube search results by query and limit, so that repeating a search, or finding
+/// the same track in another one, doesn't ask YouTube again.
+static YT_RESULTS: LazyLock<Mutex<YtResults>> = LazyLock::new(Default::default);
+const YT_RESULTS_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const YT_RESULTS_MAX: usize = 5000;
+
+#[derive(Default)]
+struct YtResults(HashMap<(String, usize), (Instant, Vec<YTVideo>)>);
+
+impl YtResults {
+    fn get(&self, now: Instant, query: &str, limit: usize) -> Option<Vec<YTVideo>> {
+        let (at, videos) = self.0.get(&(query.to_string(), limit))?;
+        (now.saturating_duration_since(*at) < YT_RESULTS_TTL).then(|| videos.clone())
+    }
+
+    /// Keeps `videos`, unless there are none: a missing video may be uploaded any time.
+    fn insert(&mut self, now: Instant, query: &str, limit: usize, videos: &[YTVideo]) {
+        if videos.is_empty() {
+            return;
+        }
+        if self.0.len() >= YT_RESULTS_MAX {
+            self.0
+                .retain(|_, (at, _)| now.saturating_duration_since(*at) < YT_RESULTS_TTL);
+        }
+        if self.0.len() >= YT_RESULTS_MAX {
+            let oldest = self.0.iter().min_by_key(|(_, (at, _))| *at);
+            if let Some(key) = oldest.map(|(key, _)| key.clone()) {
+                self.0.remove(&key);
+            }
+        }
+        self.0
+            .insert((query.to_string(), limit), (now, videos.to_vec()));
+    }
+}
+
+/// Searches YouTube as [`yt_search_simple`] does, but answers from [`YT_RESULTS`] if it can,
+/// keeps to [`YT_THROTTLE`]'s pace and fails right away while YouTube is refusing searches.
+async fn yt_search(client: &Client, query: &str, limit: usize) -> anyhow::Result<Vec<YTVideo>> {
+    let cached = YT_RESULTS.lock().unwrap().get(Instant::now(), query, limit);
+    if let Some(videos) = cached {
+        return Ok(videos);
+    }
+    YT_REFUSAL.check(Instant::now())?;
+    YT_THROTTLE.wait().await;
+    // Another search may have been refused during the wait.
+    YT_REFUSAL.check(Instant::now())?;
+    let videos = yt_search_simple(client, query, limit).await?;
+    YT_RESULTS
+        .lock()
+        .unwrap()
+        .insert(Instant::now(), query, limit, &videos);
+    Ok(videos)
+}
 
 /// Sends a YouTube search, over IPv4 only if `ipv4`.
 async fn yt_search_request(
@@ -2328,7 +2420,8 @@ where
 
 /// Searches YouTube with each of `YT_CLIENTS` in turn until one finds videos. Finding none is
 /// `Ok` once a client has answered with search results; only when none did (network errors,
-/// error statuses, responses without results) is it an error, the last client's.
+/// error statuses, responses without results) is it an error, the last client's. Always asks
+/// YouTube, as the health check needs; everything else uses [`yt_search`].
 pub async fn yt_search_simple(
     client: &Client,
     query: &str,
@@ -2346,6 +2439,7 @@ pub async fn yt_search_simple(
             yt_search_request(client, &body, ipv4)
         })
         .await;
+        YT_REFUSAL.record(Instant::now(), &data);
         let data = match data {
             Ok(data) => data,
             // The address is refused, whatever the client.
@@ -2425,10 +2519,10 @@ const YT_FIND_LIMIT: usize = 20;
 /// longer than `MAX_VIDEO_LENGTH_SECS`) is still returned, with its id only and no title.
 pub async fn yt_find_videos(client: &Client, query: &str) -> anyhow::Result<Vec<YTVideo>> {
     let Some(id) = parse_youtube_video_id(query) else {
-        return yt_search_simple(client, query, YT_FIND_LIMIT).await;
+        return yt_search(client, query, YT_FIND_LIMIT).await;
     };
     // Searching for a video's id usually finds it, which gives its title and channel.
-    let found = yt_search_simple(client, &id, 5)
+    let found = yt_search(client, &id, 5)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -3053,7 +3147,7 @@ async fn find_best_match(client: &Client, raw: &RawTrack) -> anyhow::Result<Opti
     };
     let q = raw.yt_query();
     let mut error = None;
-    let mut candidates = match yt_search_simple(client, &q, YT_CANDIDATE_LIMIT).await {
+    let mut candidates = match yt_search(client, &q, YT_CANDIDATE_LIMIT).await {
         Ok(candidates) => candidates,
         Err(e) if e.is::<YtSearchRefused>() => return Err(e),
         Err(e) => {
@@ -3067,7 +3161,7 @@ async fn find_best_match(client: &Client, raw: &RawTrack) -> anyhow::Result<Opti
 
     if let Some(label) = raw.expected_label() {
         let fallback_q = format!("{q} {label}");
-        match yt_search_simple(client, &fallback_q, YT_CANDIDATE_LIMIT).await {
+        match yt_search(client, &fallback_q, YT_CANDIDATE_LIMIT).await {
             Ok(more) => {
                 if let Some(best) = choose_best_match(raw, more.clone()) {
                     return Ok(Some(confirmed(best)));
@@ -4381,8 +4475,8 @@ impl<'a, T> MatchOrder<'a, T> {
 
 // Beatport's bot detection is the reason `create_client` impersonates Chrome's TLS
 // fingerprint at all (see CLAUDE.md); keep the artist/label fan-out modest so we don't turn
-// that into a losing battle. YouTube isn't as sensitive, so its match-resolution step below
-// gets a wider budget.
+// that into a losing battle. YouTube match resolution overlaps more, but `YT_THROTTLE` sets its
+// pace.
 const NEW_RELEASES_CONCURRENCY: usize = 8;
 const MATCH_CONCURRENCY: usize = 12;
 /// The most results a search returns, whatever the client asks for, since every result costs
@@ -5910,6 +6004,51 @@ mod youtube_failure_tests {
         })
         .await;
         assert!(result.unwrap_err().is::<YtSearchRefused>());
+    }
+
+    #[test]
+    fn a_refusal_pauses_searches_until_it_expires_or_youtube_answers() {
+        let refusal = YtRefusal(Mutex::new(None));
+        let now = Instant::now();
+        assert!(refusal.check(now).is_ok());
+        refusal.record::<()>(now, &Err(anyhow::anyhow!("no route")));
+        assert!(refusal.check(now).is_ok());
+
+        refusal.record::<()>(now, &Err(refused()));
+        assert!(refusal.check(now).is_err());
+        // Other failures say nothing about the refusal.
+        refusal.record::<()>(now, &Err(anyhow::anyhow!("no route")));
+        assert!(refusal.check(now).is_err());
+        assert!(refusal.check(now + YT_REFUSAL_PAUSE).is_ok());
+
+        refusal.record(now, &Ok(()));
+        assert!(refusal.check(now).is_ok());
+    }
+
+    #[test]
+    fn keeps_found_videos_for_a_while() {
+        let video = YTVideo {
+            title: "One More Time".into(),
+            id: "FGBhQbmPwH8".into(),
+            channel: "Daft Punk".into(),
+            duration_secs: Some(321),
+        };
+        let mut results = YtResults::default();
+        let now = Instant::now();
+        results.insert(now, "nothing", 5, &[]);
+        assert!(results.get(now, "nothing", 5).is_none());
+
+        results.insert(now, "found", 5, std::slice::from_ref(&video));
+        assert_eq!(results.get(now, "found", 5).unwrap()[0].id, video.id);
+        assert!(results.get(now, "found", 20).is_none());
+        assert!(results.get(now + YT_RESULTS_TTL, "found", 5).is_none());
+
+        let later = now + Duration::from_secs(1);
+        for i in 0..YT_RESULTS_MAX {
+            results.insert(later, &i.to_string(), 5, std::slice::from_ref(&video));
+        }
+        assert_eq!(results.0.len(), YT_RESULTS_MAX);
+        assert!(results.get(later, "found", 5).is_none());
     }
 
     #[test]

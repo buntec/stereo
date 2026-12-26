@@ -12,7 +12,10 @@
 
   YouTube may refuse a network's IPv6 address (403 or 429) while its IPv4 address works, so
   refused searches are retried over IPv4, which is then preferred for an hour
-  (`with_ipv4_fallback`). Tracks whose YouTube search fails are counted in `MatchFailures` and
+  (`with_ipv4_fallback`). To stay clear of refusals, lookups go through `yt_search`, which
+  spaces them out (`YT_THROTTLE`), keeps results for six hours (`YT_RESULTS`) and, once YouTube
+  has refused a search, fails without asking it for five minutes (`YT_REFUSAL`). The health
+  check skips all three, and its success ends the pause. Tracks whose YouTube search fails are counted in `MatchFailures` and
   reported in one warning. After `YT_MAX_FAILURES` in a row the search stops, since no source's
   tracks can be shown without YouTube.
 
