@@ -1630,6 +1630,7 @@ function App() {
       ? settings.collectionPath
       : state.collections[0].path;
     if (target !== settings.collectionPath) {
+      leavePlaylist();
       setSettings({ ...settings, collectionPath: target });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1642,6 +1643,7 @@ function App() {
       state.collection_is_valid &&
       state.collection.path !== settings.collectionPath
     ) {
+      leavePlaylist();
       setSettings({ ...settings, collectionPath: state.collection.path });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2719,6 +2721,19 @@ function App() {
     [state.dynamic_playlists],
   );
   const activePlaylist = playlists.find((p) => p.id === activePlaylistId);
+
+  function leavePlaylist() {
+    if (activePlaylistId === undefined) return;
+    setActivePlaylistId(undefined);
+    resetFiltersAndSort();
+  }
+
+  // An import can finish after the user has changed the active playlist.
+  const leavePlaylistRef = useRef(leavePlaylist);
+  useEffect(() => {
+    leavePlaylistRef.current = leavePlaylist;
+  });
+
   const currentView = useMemo(
     () => ({
       collection: settings.collectionPath,
@@ -3345,14 +3360,12 @@ function App() {
                   collections={state.collections ?? []}
                   value={settings.collectionPath}
                   setValue={(path) => {
-                    if (path !== settings.collectionPath) {
-                      setActivePlaylistId(undefined);
-                    }
+                    if (path === settings.collectionPath) return;
+                    leavePlaylist();
                     setSettings({ ...settings, collectionPath: path });
                   }}
                   onCreate={(name) => {
-                    // The backend opens the new collection, which no playlist shows.
-                    setActivePlaylistId(undefined);
+                    leavePlaylist();
                     sendMsg({ type: "create-collection", name });
                   }}
                   onImport={(repo, name, data) =>
@@ -3361,8 +3374,7 @@ function App() {
                         { type: "import-collection", repo, name, data },
                         (msg) => {
                           if (msg.type === "collection-imported") {
-                            // The backend opens the imported collection, which no playlist shows.
-                            setActivePlaylistId(undefined);
+                            leavePlaylistRef.current();
                             resolve();
                           } else if (
                             msg.type === "error-reply" &&

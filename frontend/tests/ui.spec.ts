@@ -175,7 +175,11 @@ async function openApp(
           });
           break;
         case "set-collection":
-          send({ type: "collection-info", id: message.id, collection });
+          send({
+            type: "collection-info",
+            id: message.id,
+            collection: { ...collection, path: message.path },
+          });
           break;
         case "get-track-info": {
           const track = tracks.find((track) => track.yt_id === message.yt_id);
@@ -4218,32 +4222,146 @@ test("the collection menu imports a collection file as is @webkit", async ({
   await expect(dialog).toHaveCount(0);
 });
 
-test("importing a collection leaves the open playlist", async ({ page }) => {
-  const { messages, send } = await openApp(page);
-  send({
-    type: "playlists",
-    playlists: [
-      {
-        id: "p1",
-        name: "Warmup",
-        collection: "/audit/collection.db",
-        filter_model: {},
-        sort_model: [],
-        limit: null,
-        spotify: null,
-        youtube: null,
-        updated_at: 1,
-        spotify_status: null,
-        youtube_status: null,
-      },
-    ],
-  });
+const warmup = {
+  id: "p1",
+  name: "Warmup",
+  collection: "/audit/collection.db",
+  filter_model: {
+    title: { filterType: "text", type: "contains", filter: "nothing" },
+  },
+  sort_model: [{ colId: "title", sort: "asc" }],
+  limit: null,
+  spotify: null,
+  youtube: null,
+  updated_at: 1,
+  spotify_status: null,
+  youtube_status: null,
+};
+
+const otherCollection = "/audit/Other.db";
+const collectionMenu = (page: Page) =>
+  page.locator(".collection-controls").getByRole("button").first();
+const titleColumn = (page: Page) =>
+  page.locator('.ag-header-cell[col-id="title"]');
+
+async function expectFilteredView(page: Page) {
+  await expect(titleColumn(page)).toHaveAttribute("aria-sort", "ascending");
+  await expect(
+    page.getByRole("heading", { name: "No tracks match these filters" }),
+  ).toBeVisible();
+}
+
+async function expectDefaultView(page: Page) {
+  await expect(
+    page.getByRole("button", { name: "Playlists", exact: true }),
+  ).toBeVisible();
+  await expect(titleColumn(page)).toHaveAttribute("aria-sort", "none");
+  await expect(
+    page.locator('.ag-header-cell[col-id="release_date"]'),
+  ).toHaveAttribute("aria-sort", "descending");
+  await expect(
+    page.getByRole("gridcell", { name: "Example track 1", exact: true }),
+  ).toBeVisible();
+}
+
+async function openWarmup(page: Page) {
+  const app = await openApp(page, { extraCollections: [otherCollection] });
+  app.send({ type: "playlists", playlists: [warmup] });
   await page.getByRole("button", { name: "Playlists", exact: true }).click();
   await page.getByRole("menuitemradio", { name: /Warmup/ }).click();
+  await expectFilteredView(page);
+  return app;
+}
+
+async function filterAndSwitchCollection(page: Page) {
+  await titleColumn(page).locator(".ag-header-cell-filter-button").click();
+  await page
+    .getByRole("textbox", { name: "Filter Value", exact: true })
+    .fill("nothing");
+  await page.keyboard.press("Escape");
+  await expectFilteredView(page);
+  await collectionMenu(page).click();
+  await page.getByRole("menuitemradio", { name: "Other" }).click();
+  await expect(collectionMenu(page)).toHaveText("Other");
+}
+
+test("selecting the open collection keeps its playlist and view", async ({
+  page,
+}) => {
+  await openWarmup(page);
+  await collectionMenu(page).click();
+  await page
+    .getByRole("menuitemradio", { name: "collection", exact: true })
+    .click();
   await expect(
     page.getByRole("button", { name: "Warmup", exact: true }),
   ).toBeVisible();
+  await expectFilteredView(page);
+});
 
+test("switching collections leaves a modified playlist and resets its view", async ({
+  page,
+}) => {
+  const { send } = await openApp(page, { extraCollections: [otherCollection] });
+  send({ type: "playlists", playlists: [{ ...warmup, filter_model: {} }] });
+  await page.getByRole("button", { name: "Playlists", exact: true }).click();
+  await page.getByRole("menuitemradio", { name: /Warmup/ }).click();
+  await filterAndSwitchCollection(page);
+  await expectDefaultView(page);
+});
+
+test("switching collections keeps manual filters and sorting", async ({
+  page,
+}) => {
+  await openApp(page, { extraCollections: [otherCollection] });
+  await titleColumn(page).getByText("Title", { exact: true }).click();
+  await filterAndSwitchCollection(page);
+  await expectFilteredView(page);
+});
+
+test("opening another collection's playlist applies its view", async ({
+  page,
+}) => {
+  const { send } = await openApp(page, { extraCollections: [otherCollection] });
+  const other = {
+    ...warmup,
+    id: "p2",
+    name: "Evening",
+    collection: otherCollection,
+  };
+  send({
+    type: "playlists",
+    playlists: [{ ...warmup, filter_model: {}, sort_model: [] }, other],
+  });
+  await page.getByRole("button", { name: "Playlists", exact: true }).click();
+  await page.getByRole("menuitemradio", { name: /Warmup/ }).click();
+  await page.getByRole("button", { name: "Warmup", exact: true }).click();
+  await page.getByRole("menuitemradio", { name: /Evening/ }).click();
+  await expect(collectionMenu(page)).toHaveText("Other");
+  await expect(
+    page.getByRole("button", { name: "Evening", exact: true }),
+  ).toBeVisible();
+  await expectFilteredView(page);
+});
+
+for (const change of ["collections", "collection-info"] as const) {
+  test(`a backend collection switch via ${change} clears the playlist view`, async ({
+    page,
+  }) => {
+    const { send, collection } = await openWarmup(page);
+    const other = { ...collection, path: otherCollection };
+    send(
+      change === "collections"
+        ? { type: change, collections: [other] }
+        : { type: change, collection: other },
+    );
+    await expect(collectionMenu(page)).toHaveText("Other");
+    await expectDefaultView(page);
+  });
+}
+
+test("importing a collection leaves the open playlist", async ({ page }) => {
+  const { messages, send } = await openWarmup(page);
   const dialog = await pickCollectionFile(page);
   await dialog.getByRole("button", { name: "Import" }).click();
   const imports = () => messages.filter((m) => m.type === "import-collection");
@@ -4251,10 +4369,7 @@ test("importing a collection leaves the open playlist", async ({ page }) => {
   const { id } = imports()[0] as { id: number };
   send({ type: "collection-imported", id, path: "/audit/Warm-up sets.db" });
   await expect(dialog).toHaveCount(0);
-  // The backend has opened the imported collection, which the playlist doesn't show.
-  await expect(
-    page.getByRole("button", { name: "Playlists", exact: true }),
-  ).toBeVisible();
+  await expectDefaultView(page);
 });
 
 test("a playlist can be left for no playlist", async ({ page }) => {
@@ -4307,26 +4422,7 @@ test("leaving a playlist on an empty collection resets its view", async ({
   page,
 }) => {
   const { send, tracks, collection } = await openApp(page, { empty: true });
-  send({
-    type: "playlists",
-    playlists: [
-      {
-        id: "p1",
-        name: "Warmup",
-        collection: "/audit/collection.db",
-        filter_model: {
-          title: { filterType: "text", type: "contains", filter: "nothing" },
-        },
-        sort_model: [{ colId: "title", sort: "asc" }],
-        limit: null,
-        spotify: null,
-        youtube: null,
-        updated_at: 1,
-        spotify_status: null,
-        youtube_status: null,
-      },
-    ],
-  });
+  send({ type: "playlists", playlists: [warmup] });
   await page.getByRole("button", { name: "Playlists", exact: true }).click();
   await page.getByRole("menuitemradio", { name: /Warmup/ }).click();
   await page.getByRole("button", { name: "Warmup", exact: true }).click();
