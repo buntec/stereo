@@ -61,7 +61,13 @@ export default function YouTubeVideoImportDialog({
         sourceVideo={review}
         value={review.track}
         isValid={!!review.track.title.trim()}
-        setValue={(track) => setReview({ ...review, track })}
+        // A manual fixup holds the setter for the draft it searched with.
+        // Discard the result if the user has edited that draft in the meantime.
+        setValue={(track) =>
+          setReview((current) =>
+            current === review ? { ...review, track } : current,
+          )
+        }
         resetValue={onClose}
         commit={() => onAdd(review.track)}
         requestReply={requestReply}

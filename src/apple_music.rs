@@ -224,7 +224,7 @@ fn credit_parts(credit: &str) -> Vec<Range<usize>> {
 /// separators itself ("Above & Beyond" is `above-beyond`, while "HUGEL & SOLTO (FR)" is `hugel`).
 /// Later names can't be told apart this way; `AMTrack::regroup_artist` rejoins those an artist
 /// search names.
-pub(crate) fn split_artists(credit: &str, primary: Option<&str>) -> Vec<String> {
+fn split_artists(credit: &str, primary: Option<&str>) -> Vec<String> {
     let parts = credit_parts(credit);
     if parts.is_empty() {
         return vec![];
@@ -302,7 +302,7 @@ pub(crate) fn split_mix(title: &str) -> (String, Option<String>) {
 }
 
 /// Where the bracketed group that ends `title` opens: the bracket paired with its last one.
-fn trailing_group_start(title: &str) -> Option<usize> {
+pub(crate) fn trailing_group_start(title: &str) -> Option<usize> {
     if !title.ends_with([')', ']']) {
         return None;
     }
@@ -328,7 +328,7 @@ static FEATURED_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Takes Apple's "(feat. X)" out of a title, returning each such credit with its names: the stores
 /// this app mostly takes metadata from credit featured artists as artists, not in the title.
-fn split_featured(title: &str) -> (String, Vec<(String, Vec<String>)>) {
+pub(crate) fn split_featured(title: &str) -> (String, Vec<(String, Vec<String>)>) {
     let featured = FEATURED_RE
         .captures_iter(title)
         .map(|caps| {

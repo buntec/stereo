@@ -5208,7 +5208,17 @@ test.describe("YouTube video import", () => {
       return lookups()[index].id;
     };
     await open();
-    return { dialog, review, input, lookup, open, send, adds, collection };
+    return {
+      dialog,
+      review,
+      input,
+      lookup,
+      open,
+      send,
+      adds,
+      collection,
+      messages,
+    };
   }
 
   test("reviews enriched metadata and adds only the confirmed edits", async ({
@@ -5291,6 +5301,48 @@ test.describe("YouTube video import", () => {
     await expect(review.getByLabel("Label", { exact: true })).toHaveValue("");
     await review.getByRole("button", { name: "Cancel" }).click();
     await expect(review).toHaveCount(0);
+    expect(adds()).toEqual([]);
+  });
+
+  test("a manual metadata retry uses the edits and only updates the same unchanged draft", async ({
+    page,
+  }) => {
+    const { review, lookup, send, open, messages, adds } =
+      await openImport(page);
+    const fixups = () => messages.filter((m) => m.type === "fixup-track");
+    const fill = review.getByRole("button", { name: "Fill missing metadata" });
+    const title = review.getByLabel("Title");
+    const label = review.getByLabel("Label", { exact: true });
+    const reply = (index: number, result: string) => ({
+      type: "fixup-track-reply",
+      id: fixups()[index].id,
+      track: { ...video.track, label: result },
+    });
+    send({ ...video, id: await lookup(video.track.yt_id) });
+    await title.fill("Corrected title");
+    await fill.click();
+    await expect
+      .poll(() => fixups()[0]?.track)
+      .toEqual({
+        ...video.track,
+        title: "Corrected title",
+      });
+    await title.fill("Another edit");
+    send(reply(0, "Stale"));
+    await expect(fill).toBeEnabled();
+    await expect(title).toHaveValue("Another edit");
+    await expect(label).toHaveValue("");
+
+    await fill.click();
+    await expect.poll(fixups).toHaveLength(2);
+    await review.getByRole("button", { name: "Cancel" }).click();
+    await open();
+    send({ ...video, id: await lookup(video.track.yt_id) });
+    await fill.click();
+    await expect.poll(fixups).toHaveLength(3);
+    send([reply(2, "Correct label"), reply(1, "Old draft")]);
+    await expect(label).toHaveValue("Correct label");
+    await expect(review.getByText(video.title)).toBeVisible();
     expect(adds()).toEqual([]);
   });
 

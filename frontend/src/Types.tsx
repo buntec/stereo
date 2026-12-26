@@ -33,6 +33,7 @@ export type TrackSource =
 
 export interface ITrack {
   title: string;
+  length?: number | null;
   mix_name?: string;
   artists: string[];
   yt_id: string;

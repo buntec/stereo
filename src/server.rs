@@ -1706,7 +1706,12 @@ async fn handle_msg(state: &mut SessionState, ctx: &Ctx<'_>, msg: MsgClient) -> 
                     }
                     Err(error) => {
                         tracing::warn!("YouTube video lookup failed: {error:#}");
-                        reply_error(&tx, id, "Could not load this YouTube video. Check the link and that the video is public.").await;
+                        reply_error(
+                            &tx,
+                            id,
+                            "Could not load this YouTube video. Check the URL or ID and try again.",
+                        )
+                        .await;
                     }
                 }
             });

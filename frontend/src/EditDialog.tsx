@@ -131,18 +131,16 @@ export function EditTrackDialog({
               title={sourceVideo ? "Review track" : "Edit track"}
               onOpenChange={closeDialog}
               endContent={
-                !sourceVideo && (
-                  <Tooltip content="From Beatport, Traxsource and Volumo">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      icon={<MagicWandIcon />}
-                      label="Fill missing metadata"
-                      isLoading={isFixingUp}
-                      onClick={fixup}
-                    />
-                  </Tooltip>
-                )
+                <Tooltip content="From Beatport, Traxsource and Volumo">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<MagicWandIcon />}
+                    label="Fill missing metadata"
+                    isLoading={isFixingUp}
+                    onClick={fixup}
+                  />
+                </Tooltip>
               }
             />
           }

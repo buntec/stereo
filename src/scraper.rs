@@ -2049,68 +2049,141 @@ static VIDEO_ANNOTATION: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
         r"(?ix)
         \s* [(\[] \s*
-        (?: (?:official|music|video|audio|lyrics?|visuali[sz]er|4k|uhd|hd|hq|1080p)
+        (?: (?:official|music|video|audio|(?:with\s+)?lyrics?|visuali[sz]er|
+                4k(?:\s+remaster(?:ed)?)?|uhd|hd|hq|1080p|explicit|free\s+download)
             [\s,|/-]* )+
-        [)\]]
-        | \s+ [-–—|] \s+ (?:official\s+(?:music\s+)?(?:video|audio)|lyrics?|4k|hd) \s* $",
+        [)\]]",
+    )
+    .unwrap()
+});
+static VIDEO_SUFFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?ix)
+          (?: \s+ [-–—|] \s+ lyrics?
+            | \s+ (?:[-–—|]\s+)? (?:official\s+(?:music\s+)?(?:video|audio)|4k|hd|hq)
+          )+ \s* $",
     )
     .unwrap()
 });
 
-fn youtube_track(yt_id: String, title: &str, channel: &str) -> Track {
-    static DASH: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\s+[-–—]\s+").unwrap());
+static VIDEO_DASH: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\s+[-–—]\s+").unwrap());
 
-    let cleaned = VIDEO_ANNOTATION.replace_all(title, "");
+// Keep an ambiguous ampersand credit (e.g. Above & Beyond) intact. A catalog
+// can still resolve it to separate artists since matching ignores punctuation.
+static CREDIT_SEPARATOR: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i),\s*|\s+(?:feat\.?|ft\.?|featuring|x|vs\.?)\s+").unwrap()
+});
+
+fn ends_in_mix_keyword(segment: &str) -> bool {
+    segment
+        .split_whitespace()
+        .next_back()
+        .is_some_and(|word| MIX_KEYWORDS.contains(&word.to_lowercase().as_str()))
+}
+
+fn youtube_mix(name: &str, topic: bool) -> (String, Option<String>) {
+    // A label often follows the version, e.g. "Song (Luna Remix) [Label]"
+    // or "Song (Luna Remix) | Label". Only discard it if a version was found.
+    let mut prefix = name
+        .split_once(" | ")
+        .map_or(name, |(before, _)| before)
+        .trim_end();
+    while let Some(start) = apple_music::trailing_group_start(prefix) {
+        let (mut title, mix) = apple_music::split_mix(prefix);
+        if mix.is_some() {
+            let suffix = name[prefix.len()..].trim();
+            if matches!(
+                suffix
+                    .trim_matches(['(', ')', '[', ']'])
+                    .to_lowercase()
+                    .as_str(),
+                "remaster" | "remastered"
+            ) {
+                title.push(' ');
+                title.push_str(suffix);
+            }
+            return (title, mix);
+        }
+        prefix = prefix[..start].trim_end();
+    }
+
+    // Only interpret a whole separated segment as a mix after taking off
+    // the artist. A word like "Dub" at the start of the song is not a mix.
+    if !topic {
+        if let Some(dash) = VIDEO_DASH.find_iter(name).last() {
+            let suffix = &name[dash.end()..];
+            if ends_in_mix_keyword(suffix) {
+                return (name[..dash.start()].to_owned(), Some(suffix.to_owned()));
+            }
+        }
+    }
+    static CUT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\s+((?:extended|radio|club|original)\s+(?:mix|edit|version))$")
+            .unwrap()
+    });
+    if let Some(cut) = CUT.captures(name) {
+        let title = &name[..cut.get(0).unwrap().start()];
+        if !title.ends_with(['-', '–', '—']) {
+            return (title.to_owned(), Some(cut[1].to_owned()));
+        }
+    }
+    (name.to_owned(), None)
+}
+
+fn youtube_track(video: &YTVideo) -> Track {
+    let cleaned = VIDEO_ANNOTATION.replace_all(&video.title, "");
+    let cleaned = VIDEO_SUFFIX.replace(&cleaned, "");
     let name = if cleaned.trim().is_empty() {
-        title.trim()
+        video.title.trim()
     } else {
         cleaned.trim()
     };
-    let (mut title, mut mix_name) = apple_music::split_mix(name);
-    // Take off a separated suffix before looking for the artist, so that
-    // "Song - Extended Mix" without an artist uses the channel.
-    if let [_, .., suffix] = title_segments(name).as_slice() {
-        if mix_name.is_none() && extract_mix_tag(suffix).is_some() {
-            let prefix = name[..name.len() - suffix.len()].trim_end();
-            title = prefix
-                .trim_end_matches(['-', '–', '—', '|'])
-                .trim_end()
-                .to_owned();
-            mix_name = Some(suffix.trim().to_owned());
+    let channel = video.channel.trim();
+    let artist = topic_artist(channel.to_owned());
+    let topic = artist != channel;
+    // Topic titles have no artist prefix. "Song - Extended Mix" is also
+    // uncredited, but "Artist - Track Extended Mix" has an artist.
+    let separator = VIDEO_DASH.find(name).filter(|dash| {
+        let rest = &name[dash.end()..];
+        let only_cut = !VIDEO_DASH.is_match(rest) && ends_in_mix_keyword(rest) && is_cut(rest);
+        !topic && !only_cut
+    });
+    let (mut artists, name) = match separator {
+        Some(dash) => {
+            let names = CREDIT_SEPARATOR
+                .split(&name[..dash.start()])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            (names, &name[dash.end()..])
+        }
+        _ => (vec![artist], name),
+    };
+    let (name, featured) = apple_music::split_featured(name);
+    for (credit, _) in featured {
+        for part in CREDIT_SEPARATOR.split(&credit) {
+            if !part.is_empty() && !artists.iter().any(|a| a.eq_ignore_ascii_case(part)) {
+                artists.push(part.to_owned());
+            }
         }
     }
-
-    let channel = channel.trim();
-    let artist = topic_artist(channel.to_owned());
-    // The uploader is often a label. A Topic channel, however, already
-    // identifies the artist and the whole title belongs to the song.
-    let artists = match DASH.find(&title) {
-        Some(dash) if artist == channel => {
-            let artists = apple_music::split_artists(&title[..dash.start()], Some(channel));
-            title = title[dash.end()..].to_owned();
-            artists
-        }
-        _ => vec![artist],
-    };
+    let (title, mix_name) = youtube_mix(&name, topic);
     Track {
-        yt_id,
+        yt_id: video.id.clone(),
         title,
         artists,
         mix_name,
+        length: video.duration_secs.map(i64::from),
         ..Default::default()
     }
 }
 
-/// Look up this exact upload, including long videos YouTube search would drop.
-pub async fn lookup_youtube_video(
-    client: Arc<Client>,
-    yt_id: String,
-) -> anyhow::Result<(Track, String, String)> {
-    let url = format!("https://www.youtube.com/watch?v={yt_id}");
+async fn youtube_oembed(client: &Client, url: &str, yt_id: &str) -> anyhow::Result<YTVideo> {
     let response = client
         .get("https://www.youtube.com/oembed")
-        .query(&[("format", "json"), ("url", &url)])
+        .query(&[("format", "json"), ("url", url)])
         .send()
         .await?;
     let data = response_json(response).await?;
@@ -2120,9 +2193,42 @@ pub async fn lookup_youtube_video(
             .filter(|v| !v.trim().is_empty())
             .with_context(|| format!("YouTube omitted {key}"))
     };
-    let title = field("title")?;
-    let channel = field("author_name")?;
-    let track = youtube_track(yt_id, title, channel);
+    Ok(YTVideo {
+        id: yt_id.to_owned(),
+        title: field("title")?.to_owned(),
+        channel: field("author_name")?.to_owned(),
+        duration_secs: None,
+    })
+}
+
+// Public videos can disable embedding. Only then (or on another oEmbed
+// failure) try search, which omits long videos and can return an ID alone.
+async fn import_video(
+    oembed: anyhow::Result<YTVideo>,
+    search: impl std::future::Future<Output = anyhow::Result<Vec<YTVideo>>>,
+) -> anyhow::Result<YTVideo> {
+    let error = match oembed {
+        Ok(video) => return Ok(video),
+        Err(error) => error,
+    };
+    tokio::time::timeout(Duration::from_secs(15), search)
+        .await??
+        .into_iter()
+        .find(|video| !video.title.trim().is_empty())
+        .with_context(|| format!("YouTube search missed the video after oEmbed failed: {error:#}"))
+}
+
+pub async fn lookup_youtube_video(
+    client: Arc<Client>,
+    yt_id: String,
+) -> anyhow::Result<(Track, String, String)> {
+    let url = format!("https://www.youtube.com/watch?v={yt_id}");
+    let video = import_video(
+        youtube_oembed(&client, &url, &yt_id).await,
+        yt_find_videos(&client, &url),
+    )
+    .await?;
+    let track = youtube_track(&video);
     let enriched = tokio::time::timeout(
         Duration::from_secs(10),
         find_fixup(client, &track, same_recording),
@@ -2130,11 +2236,7 @@ pub async fn lookup_youtube_video(
     .await
     .ok()
     .flatten();
-    Ok((
-        enriched.unwrap_or(track),
-        title.to_owned(),
-        channel.to_owned(),
-    ))
+    Ok((enriched.unwrap_or(track), video.title, video.channel))
 }
 
 fn parse_lockup_track(lockup: &serde_json::Value) -> Option<Track> {
@@ -3531,11 +3633,21 @@ pub async fn fixup_track(client: Arc<Client>, track: Track) -> anyhow::Result<Op
 /// A high overall score alone can hide a missing remix credit or a different
 /// song by the same artist. Require agreement on each field for automatic imports.
 fn same_recording(track: &Track, raw: &RawTrack) -> bool {
-    use crate::utils::{normalize_for_match, strip_artist_disambiguators};
-    let artists =
-        |names: &[String]| normalize_for_match(&strip_artist_disambiguators(&names.join(" ")));
+    use crate::utils::{normalize_for_match, strip_artist_disambiguators, strip_feat};
+    let artists = |names: &[String]| {
+        let credits = names
+            .iter()
+            .flat_map(|name| CREDIT_SEPARATOR.split(name))
+            .collect::<Vec<_>>();
+        normalize_for_match(&strip_artist_disambiguators(&credits.join(" ")))
+    };
     let mix = track.mix_name.as_deref().filter(|m| !is_original_mix(m));
-    normalize_for_match(&track.title) == normalize_for_match(raw.expected_title())
+    // strip_feat removes everything after the credit, which can include a
+    // remix in the catalog title even when the mix field says "Original".
+    bracketed_mix_tags(&track.title.to_lowercase())
+        == bracketed_mix_tags(&raw.expected_title().to_lowercase())
+        && normalize_for_match(&strip_feat(&track.title))
+            == normalize_for_match(&strip_feat(raw.expected_title()))
         && artists(&track.artists) == artists(raw.expected_artists())
         && mix.map(normalize_for_match) == raw.expected_mix().as_deref().map(normalize_for_match)
 }
@@ -5851,7 +5963,7 @@ mod remix_match_tests {
             (
                 "HUGEL & SOLTO — Jamaican (Bam Bam) [Extended Mix] (Official Music Video)",
                 "Dance TV",
-                vec!["HUGEL", "SOLTO"],
+                vec!["HUGEL & SOLTO"],
                 "Jamaican (Bam Bam)",
                 Some("Extended Mix"),
             ),
@@ -5905,7 +6017,7 @@ mod remix_match_tests {
                 Some("DJ Nu Bootleg"),
             ),
         ] {
-            let track = youtube_track("id".into(), upload, channel);
+            let track = youtube_track(&video_from(upload, channel));
             assert_eq!(track.artists, artists, "{upload}");
             assert_eq!(track.title, title, "{upload}");
             assert_eq!(track.mix_name.as_deref(), mix, "{upload}");
@@ -5913,24 +6025,158 @@ mod remix_match_tests {
     }
 
     #[test]
+    fn youtube_mix_words_and_label_suffixes_do_not_replace_the_artist() {
+        for (upload, title, mix) in [
+            (
+                "Artist - Track (Extended Mix) [Great Label]",
+                "Track",
+                Some("Extended Mix"),
+            ),
+            (
+                "Artist - Track (Extended Mix) | Great Label",
+                "Track",
+                Some("Extended Mix"),
+            ),
+            (
+                "Artist - Track (Someone Remix) (Free Download)",
+                "Track",
+                Some("Someone Remix"),
+            ),
+            (
+                "Artist - Track (Someone Remix) HQ",
+                "Track",
+                Some("Someone Remix"),
+            ),
+            ("Artist - Track Extended Mix", "Track", Some("Extended Mix")),
+            ("Artist - Track - Club Edit", "Track", Some("Club Edit")),
+            ("Artist - Track - Luna Remix", "Track", Some("Luna Remix")),
+            (
+                "Beats International - Dub Be Good To Me",
+                "Dub Be Good To Me",
+                None,
+            ),
+            ("Dead Prez - Mix It Up (Official Video)", "Mix It Up", None),
+            ("Above & Beyond - Sun & Moon", "Sun & Moon", None),
+        ] {
+            let track = youtube_track(&video_from(upload, "Great Label"));
+            assert_eq!(
+                track.artists,
+                [upload.split_once(" - ").unwrap().0],
+                "{upload}"
+            );
+            assert_eq!(track.title, title, "{upload}");
+            assert_eq!(track.mix_name.as_deref(), mix, "{upload}");
+        }
+        let topic = youtube_track(&video_from(
+            "One - Two (Radio Edit) [Remastered]",
+            "Artist - Topic",
+        ));
+        assert_eq!(topic.artists, ["Artist"]);
+        assert_eq!(topic.title, "One - Two [Remastered]");
+        assert_eq!(topic.mix_name.as_deref(), Some("Radio Edit"));
+    }
+
+    #[test]
+    fn youtube_presentation_tags_do_not_block_catalog_matches() {
+        for suffix in [
+            "(Official Video) (4K Remaster)",
+            "(Official Video) HD",
+            "Official Video",
+            "Official Music Video",
+            "Official Music Video [HQ]",
+            "Official Audio",
+            "4K",
+            "(with lyrics)",
+            "[Explicit]",
+            "(Free Download)",
+        ] {
+            let upload = format!("Rick Astley - Never Gonna Give You Up {suffix}");
+            let track = youtube_track(&video_from(&upload, "Label"));
+            assert_eq!(track.title, "Never Gonna Give You Up", "{upload}");
+            assert_eq!(track.artists, ["Rick Astley"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn youtube_import_falls_back_only_when_oembed_fails() {
+        let mut direct = video("Long video");
+        direct.duration_secs = None;
+        let hit = import_video(Ok(direct), async { panic!("unexpected search") })
+            .await
+            .unwrap();
+        assert_eq!(youtube_track(&hit).length, None);
+
+        let refused = || Err(anyhow::anyhow!("HTTP 401"));
+        let hit = import_video(refused(), async {
+            let mut result = video_from("Track", "Artist");
+            result.duration_secs = Some(211);
+            Ok(vec![result])
+        })
+        .await
+        .unwrap();
+        let track = youtube_track(&hit);
+        assert_eq!(track.length, Some(211));
+        assert_eq!(track.title, "Track");
+        assert_eq!(track.artists, ["Artist"]);
+        assert!(import_video(refused(), async { Ok(vec![video("")]) })
+            .await
+            .is_err());
+        assert!(import_video(refused(), async { anyhow::bail!("offline") })
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn youtube_credits_match_separate_catalog_artists() {
+        for (upload, catalog_title, mix) in [
+            (
+                "Artist feat. Singer - Track (Club Mix)",
+                "Track",
+                "Club Mix",
+            ),
+            ("Artist ft. Singer - Track", "Track", "Original Mix"),
+            ("Artist featuring Singer - Track", "Track", "Original Mix"),
+            ("Artist x Singer - Track", "Track", "Original Mix"),
+            ("Artist vs. Singer - Track", "Track", "Original Mix"),
+            (
+                "Artist - Track (feat. Singer) [Club Mix]",
+                "Track feat. Singer",
+                "Club Mix",
+            ),
+        ] {
+            let track = youtube_track(&video_from(upload, "Label"));
+            assert_eq!(track.artists, ["Artist", "Singer"], "{upload}");
+            assert_eq!(track.title, "Track", "{upload}");
+            let mut candidate = bp_track(catalog_title, mix);
+            candidate.artists = vec!["Artist".into(), "Singer".into()];
+            assert!(same_recording(&track, &RawTrack::Bp(candidate)), "{upload}");
+        }
+        let track = youtube_track(&video_from("Artist & Singer - Track", "Label"));
+        let mut candidate = bp_track("Track", "Original Mix");
+        candidate.artists = vec!["Artist x Singer".into()];
+        assert!(same_recording(&track, &RawTrack::Bp(candidate)));
+        let mut remix = bp_track("Track feat. Singer (Luna Remix)", "Original Mix");
+        remix.artists = vec!["Artist".into(), "Singer".into()];
+        assert!(!same_recording(&track, &RawTrack::Bp(remix)));
+    }
+
+    #[test]
     fn automatic_video_fixup_requires_the_same_recording() {
-        let track = youtube_track(
-            "id".into(),
+        let track = youtube_track(&video_from(
             "Aquarius Heaven - Just Like Magic (Luna Remix)",
             "Label",
-        );
+        ));
         let candidate = |mix| RawTrack::Bp(bp_track("Just Like Magic", mix));
         assert!(same_recording(&track, &candidate("LUNA Remix")));
         assert!(!same_recording(&track, &candidate("Other Remix")));
         assert!(!same_recording(&track, &candidate("Original Mix")));
-        let original = youtube_track("id".into(), "Just Like Magic", "Aquarius Heaven - Topic");
+        let original = youtube_track(&video_from("Just Like Magic", "Aquarius Heaven - Topic"));
         assert!(same_recording(&original, &candidate("Original Mix")));
         assert!(!same_recording(&original, &candidate("Luna Remix")));
-        let bootleg = youtube_track(
-            "id".into(),
+        let bootleg = youtube_track(&video_from(
             "Just Like Magic [Bootleg]",
             "Aquarius Heaven - Topic",
-        );
+        ));
         assert!(!same_recording(&bootleg, &candidate("Original Mix")));
     }
 
