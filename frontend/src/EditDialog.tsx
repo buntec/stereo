@@ -281,7 +281,7 @@ export function EditTrackDialog({
                   <FormLayout>
                     <TextInput
                       label="Beatport ID"
-                      value={value.bp_id !== undefined ? `${value.bp_id}` : ""}
+                      value={value.bp_id?.toString() ?? ""}
                       onChange={(v) =>
                         setValue({
                           ...value,

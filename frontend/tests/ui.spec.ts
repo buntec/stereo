@@ -5295,10 +5295,16 @@ test.describe("YouTube video import", () => {
     page,
   }) => {
     const { review, lookup, send, adds } = await openImport(page);
-    send({ ...video, id: await lookup(video.track.yt_id) });
+    send({
+      ...video,
+      id: await lookup(video.track.yt_id),
+      track: { ...video.track, bp_id: null, bpm: null, label: null },
+    });
     await expect(review.getByLabel("Title")).toHaveValue("Yelli");
     await expect(review.getByLabel("Mix name")).toHaveValue("Luna Remix");
     await expect(review.getByLabel("Label", { exact: true })).toHaveValue("");
+    await review.getByText("Advanced identifiers").click();
+    await expect(review.getByLabel("Beatport ID")).toHaveValue("");
     await review.getByRole("button", { name: "Cancel" }).click();
     await expect(review).toHaveCount(0);
     expect(adds()).toEqual([]);

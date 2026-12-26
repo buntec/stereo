@@ -37,7 +37,7 @@ export interface ITrack {
   mix_name?: string;
   artists: string[];
   yt_id: string;
-  bp_id?: number;
+  bp_id?: number | null;
   sp_id?: string;
   mb_id?: string;
   release_date?: string;
