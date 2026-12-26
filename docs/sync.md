@@ -37,7 +37,10 @@
   two tabs from syncing the same playlist to the same service concurrently.
 
 - **Dynamic playlists** — `PlaylistMenu` (collection toolbar) opens/saves views and shows when
-  the grid differs from the active one ("modified"); "No playlist" and "Reset filters and
-  sorting" leave the active playlist for the default view; `PlaylistsDialog` edits a playlist
-  and its Spotify/YouTube exports. Opening a playlist switches the collection and applies its
-  filter/sort to the grid (and to the saved grid state, for when the grid isn't mounted).
+  the grid differs from the active one ("modified"). "No playlist" and "Reset filters and
+  sorting" leave the active playlist for the default view. Switching collections also
+  resets the view of an active playlist, discarding unsaved changes. Without
+  an active playlist, filters and sorting carry over. Column layout always stays the same.
+  Opening another playlist switches to its collection and applies its filters and sorting
+  to the grid and to the saved grid state used when the grid mounts.
+  `PlaylistsDialog` edits a playlist and its Spotify/YouTube exports.
