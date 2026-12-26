@@ -66,21 +66,24 @@ const dateOperators: Record<string, string> = {
   lessThanOrEqual: "on or before",
 };
 
-function describeCondition(field: string, condition: Condition) {
+function describeCondition(
+  field: string,
+  condition: Condition,
+): [subject: string, predicate: string] {
   const name = trackHeaders[field] ?? "Unknown column";
   const { type, filterType, filter, filterTo } = condition;
-  if (type === "blank") return `${name} is blank`;
-  if (type === "notBlank") return `${name} is not blank`;
+  if (type === "blank") return [name, "is blank"];
+  if (type === "notBlank") return [name, "is not blank"];
 
   if (filterType === "text" && Object.hasOwn(textOperators, type))
-    return `${name} ${textOperators[type]} “${filter}”`;
+    return [name, `${textOperators[type]} “${filter}”`];
   if (filterType === "date") {
     const subject = field === "release_date" ? "Released" : name;
     const from = condition.dateFrom?.slice(0, 10);
     if (type === "inRange")
-      return `${subject} ${from} through ${condition.dateTo?.slice(0, 10)}`;
+      return [subject, `${from} through ${condition.dateTo?.slice(0, 10)}`];
     if (Object.hasOwn(dateOperators, type))
-      return `${subject} ${dateOperators[type]} ${from}`;
+      return [subject, `${dateOperators[type]} ${from}`];
   }
   if (
     filterType === "number" &&
@@ -97,8 +100,8 @@ function describeCondition(field: string, condition: Condition) {
         typeof filter === "number" &&
         Number.isInteger(filter)
       ) {
-        if (type === "greaterThan") return `${filter + 1}+ stars`;
-        if (type === "greaterThanOrEqual") return `${filter}+ stars`;
+        if (type === "greaterThan") return ["", `${filter + 1}+ stars`];
+        if (type === "greaterThanOrEqual") return ["", `${filter}+ stars`];
       }
       const unit =
         field === "bpm"
@@ -106,11 +109,11 @@ function describeCondition(field: string, condition: Condition) {
           : filter === 1 && type !== "inRange"
             ? "star"
             : "stars";
-      return `${type === "equals" ? filter : value} ${unit}`;
+      return ["", `${type === "equals" ? filter : value} ${unit}`];
     }
-    return `${name} ${value}`;
+    return [name, value];
   }
-  return `${name} (unsupported filter)`;
+  return [name, "(unsupported filter)"];
 }
 
 function describeFilter(field: string, model: unknown) {
@@ -118,11 +121,16 @@ function describeFilter(field: string, model: unknown) {
     operator?: string;
     conditions?: Condition[];
   };
-  if (Array.isArray(filter?.conditions))
-    return filter.conditions
-      .map((c) => describeCondition(field, c))
-      .join(filter.operator?.toUpperCase() === "OR" ? " or " : " and ");
-  return describeCondition(field, filter ?? {});
+  const conditions = filter?.conditions ?? [filter ?? {}];
+  let previousSubject = "";
+  return conditions
+    .map((condition) => {
+      const [subject, predicate] = describeCondition(field, condition);
+      const repeat = subject === previousSubject;
+      previousSubject = subject;
+      return subject && !repeat ? `${subject} ${predicate}` : predicate;
+    })
+    .join(filter?.operator?.toUpperCase() === "OR" ? " or " : " and ");
 }
 
 function describeSort({ colId, sort }: SortModelItem) {
@@ -144,9 +152,9 @@ export function describeView(
   }: Pick<IPlaylist, "filter_model" | "sort_model"> & { limit?: number | null },
   mode: "playlist" | "toolbar" = "playlist",
 ): string {
-  const parts = Object.entries(filter_model).map(([field, model]) =>
-    describeFilter(field, model),
-  );
+  const parts = Object.entries(filter_model)
+    .map(([field, model]) => describeFilter(field, model))
+    .filter(Boolean);
   if (mode === "playlist" && !parts.length) parts.push("all tracks");
   if (mode === "playlist" || !sameSort(sort_model, TRACKS_DEFAULT_SORT))
     parts.push(

@@ -2783,6 +2783,20 @@ function App() {
     () => describeView(currentView, "toolbar"),
     [currentView],
   );
+  // Astryx's toolbar includes CSS-hidden tab stops in arrow navigation.
+  // Unmount the trigger when there isn't room for a readable summary.
+  const [summaryFits, setSummaryFits] = useState(false);
+  const measureSummary = useCallback((slot: HTMLElement | null) => {
+    if (!slot) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const rem = parseFloat(
+        getComputedStyle(document.documentElement).fontSize,
+      );
+      setSummaryFits(entry.contentRect.width >= 8 * rem);
+    });
+    observer.observe(slot);
+    return () => observer.disconnect();
+  }, []);
   const isPlaylistModified =
     !!activePlaylist && !sameView(activePlaylist, currentView);
   const hasPlaylistSyncErrors = playlists.some((p) =>
@@ -3798,35 +3812,50 @@ function App() {
                             onReset={resetColumnState}
                           />
                         )}
-                        <Text type="label" hasTabularNumbers>
-                          {visibleTrackCount}
-                          {filteredRowCount !== undefined &&
-                          state.collection &&
-                          filteredRowCount !== state.collection.size
-                            ? ` / ${state.collection.size}`
-                            : ""}{" "}
-                          tracks
-                        </Text>
-                        {!narrow && state.collection && viewSummary && (
-                          <StackItem size="fill" className="view-summary">
-                            <Tooltip
-                              content={viewSummary}
-                              placement="below"
-                              focusTrigger="always"
+                        <HStack
+                          className="track-count-and-summary"
+                          gap={0}
+                          vAlign="center"
+                        >
+                          <Text type="label" hasTabularNumbers>
+                            {visibleTrackCount}
+                            {filteredRowCount !== undefined &&
+                            state.collection &&
+                            filteredRowCount !== state.collection.size
+                              ? ` / ${state.collection.size}`
+                              : ""}{" "}
+                            tracks
+                          </Text>
+                          {!narrow && state.collection && viewSummary && (
+                            <StackItem
+                              size="fill"
+                              className="view-summary"
+                              ref={measureSummary}
                             >
-                              <HStack tabIndex={0}>
-                                <Text
-                                  type="supporting"
-                                  color="secondary"
-                                  maxLines={1}
-                                  hasTruncateTooltip={false}
+                              {summaryFits && (
+                                <Tooltip
+                                  content={viewSummary}
+                                  placement="above"
+                                  focusTrigger="always"
                                 >
-                                  {viewSummary}
-                                </Text>
-                              </HStack>
-                            </Tooltip>
-                          </StackItem>
-                        )}
+                                  <HStack
+                                    className="view-summary-trigger"
+                                    tabIndex={0}
+                                  >
+                                    <Text
+                                      type="supporting"
+                                      color="secondary"
+                                      maxLines={1}
+                                      hasTruncateTooltip={false}
+                                    >
+                                      {viewSummary}
+                                    </Text>
+                                  </HStack>
+                                </Tooltip>
+                              )}
+                            </StackItem>
+                          )}
+                        </HStack>
                       </>
                     )}
                   </HStack>

@@ -1318,6 +1318,7 @@ export const TracksGrid = ({
       field: "yt_id",
       headerName: "",
       cellRenderer: PlayControlRenderer,
+      sortable: false,
       ...controlsColumn(CONTROLS_WIDTH),
     },
     {

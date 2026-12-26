@@ -1,6 +1,7 @@
 import type { SortModelItem } from "./Types.tsx";
 
 export const trackHeaders: Record<string, string> = {
+  yt_id: "YouTube ID",
   title: "Title",
   artists: "Artist",
   label: "Label",
