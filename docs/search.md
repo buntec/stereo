@@ -10,14 +10,18 @@
   actual playback comes from YouTube. A failing backend is reported to the client as a warning
   rather than silently yielding fewer results.
 
+  Track matching and the video picker share `yt_search`. Across sessions, `YT_SEARCHES` starts
+  lookups at least 300 ms apart. This interval is an estimate. YouTube publishes no limit. Concurrent
+  lookups for the same query and limit share non-empty results. The in-memory cache holds up to
+  5,000 such results for six hours.
+
   YouTube may refuse a network's IPv6 address (403 or 429) while its IPv4 address works, so
   refused searches are retried over IPv4, which is then preferred for an hour
-  (`with_ipv4_fallback`). To stay clear of refusals, lookups go through `yt_search`, which
-  spaces them out (`YT_THROTTLE`), keeps results for six hours (`YT_RESULTS`) and, once YouTube
-  has refused a search, fails without asking it for five minutes (`YT_REFUSAL`). The health
-  check skips all three, and its success ends the pause. Tracks whose YouTube search fails are counted in `MatchFailures` and
-  reported in one warning. After `YT_MAX_FAILURES` in a row the search stops, since no source's
-  tracks can be shown without YouTube.
+  (`with_ipv4_fallback`). If the refusal persists, uncached lookups fail without contacting
+  YouTube for five minutes or until YouTube answers again. The health check always asks
+  YouTube directly via `yt_search_simple` and can end the pause early. `MatchFailures` counts
+  failed track lookups and reports them in one warning. After `YT_MAX_FAILURES` in a row the
+  search stops, since no source's tracks can be shown without YouTube.
 
   Label and artist searches, and latest releases, fetch each source's catalog for the name
   instead of searching text: `Credit` and `pick_credit` resolve the name to the source's label
