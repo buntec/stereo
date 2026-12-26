@@ -163,6 +163,7 @@ async function openApp(
           break;
         }
         case "set-repo":
+          if (message.path !== repoPath) break;
           send({
             type: "collections",
             collections: options.noCollection
@@ -4326,6 +4327,36 @@ test("retrying Git sync reopens the same collection with its playlist", async ({
     page.getByRole("button", { name: "Warmup", exact: true }),
   ).toBeVisible();
   await expectFilteredView(page);
+});
+
+test("a repo switch clears the old playlist view when both lists arrive together", async ({
+  page,
+}) => {
+  const { send, messages, collection } = await openWarmup(page);
+  send({
+    type: "repos",
+    repos: [
+      { path: "/audit", remote: null },
+      { path: "/sets", remote: null },
+    ],
+  });
+  await collectionMenu(page).click();
+  await page.getByRole("menuitemradio", { name: /^sets/ }).click();
+  await expect
+    .poll(() =>
+      messages.some((m) => m.type === "set-repo" && m.path === "/sets"),
+    )
+    .toBe(true);
+  send([
+    {
+      type: "collections",
+      collections: [{ ...collection, path: "/sets/Dance.db" }],
+    },
+    { type: "git-remote", url: null },
+    { type: "playlists", playlists: [] },
+  ]);
+  await expect(collectionMenu(page)).toHaveText("Dance");
+  await expectDefaultView(page);
 });
 
 test("selecting the open collection keeps its playlist and view", async ({

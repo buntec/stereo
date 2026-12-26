@@ -1622,28 +1622,6 @@ function App() {
     [updatePlaylist, settings.shufflePlay],
   );
 
-  // Auto-select repo when list first arrives (or changes)
-  useEffect(() => {
-    if (!state.repos || state.repos.length === 0) return;
-    const paths = state.repos.map((r) => r.path);
-    const target = paths.includes(settings.repoPath)
-      ? settings.repoPath
-      : state.repos[0].path;
-    if (target !== settings.repoPath) {
-      setSettings({ ...settings, repoPath: target });
-    }
-    // The repo list is re-sent after clones, remote changes etc.; re-selecting the same repo
-    // would close the open collection and run another sync for nothing.
-    if (activeRepo.current !== target) {
-      activeRepo.current = target;
-      dispatch({ type: "clear-repo-lists" });
-      const resume = lostRepo.current === target;
-      lostRepo.current = null;
-      sendMsg({ type: "set-repo", path: target, resume });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.repos]);
-
   const playingResultId = currentResultId(state);
   useEffect(() => {
     if (!state.current_id) return;
@@ -2707,11 +2685,34 @@ function App() {
       resetFiltersAndSort();
   }
 
-  // An import can finish after the user has changed the active playlist.
+  // An import or clone can finish after the user has changed the active playlist.
   const leavePlaylistRef = useRef(leavePlaylist);
   useEffect(() => {
     leavePlaylistRef.current = leavePlaylist;
   });
+
+  // Auto-select repo when list first arrives (or changes)
+  useEffect(() => {
+    if (!state.repos || state.repos.length === 0) return;
+    const paths = state.repos.map((r) => r.path);
+    const target = paths.includes(settings.repoPath)
+      ? settings.repoPath
+      : state.repos[0].path;
+    if (target !== settings.repoPath) {
+      if (settings.repoPath) leavePlaylist();
+      setSettings({ ...settings, repoPath: target });
+    }
+    // The repo list is re-sent after clones, remote changes etc.; re-selecting the same repo
+    // would close the open collection and run another sync for nothing.
+    if (activeRepo.current !== target) {
+      activeRepo.current = target;
+      dispatch({ type: "clear-repo-lists" });
+      const resume = lostRepo.current === target;
+      lostRepo.current = null;
+      sendMsg({ type: "set-repo", path: target, resume });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.repos]);
 
   // Auto-select collection when list changes after a repo switch
   useEffect(() => {
@@ -3452,6 +3453,8 @@ function App() {
                   repos={state.repos ?? []}
                   repoPath={settings.repoPath}
                   setRepoPath={(path) => {
+                    // Leave while the old repo's playlists are still loaded.
+                    if (path !== settings.repoPath) leavePlaylist();
                     setSettings({ ...settings, repoPath: path });
                     activeRepo.current = path;
                     dispatch({ type: "clear-repo-lists" });
@@ -3465,6 +3468,8 @@ function App() {
                         const path = msg.path;
                         if (path) {
                           // The server has already switched to (and is syncing) the clone.
+                          if (path !== activeRepo.current)
+                            leavePlaylistRef.current();
                           activeRepo.current = path;
                           collectionSelection.current = null;
                           setSettings((s) => ({ ...s, repoPath: path }));
