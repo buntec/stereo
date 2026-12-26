@@ -69,6 +69,7 @@ const dateOperators: Record<string, string> = {
 function describeCondition(
   field: string,
   condition: Condition,
+  useReleased: boolean,
 ): [subject: string, predicate: string] {
   const name = trackColumnName(field);
   const unsupported: [string, string] = [name, "(unsupported filter)"];
@@ -84,12 +85,13 @@ function describeCondition(
   )
     return [name, `${textOperators[type]} “${filter}”`];
   if (filterType === "date" && typeof condition.dateFrom === "string") {
-    const subject = field === "release_date" ? "Released" : name;
+    const datePhrase = (value: string): [string, string] =>
+      useReleased ? ["Released", value] : [name, `is ${value}`];
     const from = condition.dateFrom.slice(0, 10);
     if (type === "inRange" && typeof condition.dateTo === "string")
-      return [subject, `${from} through ${condition.dateTo.slice(0, 10)}`];
+      return datePhrase(`${from} through ${condition.dateTo.slice(0, 10)}`);
     if (Object.hasOwn(dateOperators, type))
-      return [subject, `${dateOperators[type]} ${from}`];
+      return datePhrase(`${dateOperators[type]} ${from}`);
   }
   if (
     filterType === "number" &&
@@ -131,10 +133,18 @@ function describeFilter(field: string, model: unknown) {
   const or =
     typeof filter?.operator === "string" &&
     filter.operator.toUpperCase() === "OR";
+  // A blank date needs the noun “Release” for both conditions.
+  const useReleased =
+    field === "release_date" &&
+    !conditions.some((c) => c?.type === "blank" || c?.type === "notBlank");
   let previousSubject = "";
   return conditions
     .map((condition) => {
-      const [subject, predicate] = describeCondition(field, condition);
+      const [subject, predicate] = describeCondition(
+        field,
+        condition,
+        useReleased,
+      );
       const repeat = subject === previousSubject;
       previousSubject = subject;
       return subject && !repeat ? `${subject} ${predicate}` : predicate;

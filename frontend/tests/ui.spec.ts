@@ -2266,6 +2266,22 @@ test("view summaries describe the grid operators and column names", () => {
   ).toBe("Released after 2021-01-01 and before 2022-01-01");
   expect(
     summary({
+      release_date: {
+        operator: "OR",
+        conditions: [date("blank"), date("greaterThan")],
+      },
+    }),
+  ).toBe("Release is blank or is after 2021-01-01");
+  expect(
+    summary({
+      release_date: {
+        operator: "OR",
+        conditions: [date("lessThan"), date("blank")],
+      },
+    }),
+  ).toBe("Release is before 2021-01-01 or is blank");
+  expect(
+    summary({
       bpm: {
         operator: "OR",
         conditions: [number("equals", 120), number("equals", 130)],
