@@ -35,6 +35,11 @@ The UI lives in `frontend/src/` and uses React 19, TypeScript and Vite. See the
   shows controls for the playing track and top of the grid, also bound to
   `c` and `t`. `useGridScrollState.ts` governs when the controls appear.
 
+- The collection toolbar summarizes active column filters and non-default sorting
+  beside the track count. Focus or hover for the full text. Narrow windows and
+  search results omit it. `describeView` in `playlists.ts` also describes saved
+  playlists, including their sort and limit, using the grid labels in `trackColumns.ts`.
+
 ## Navigation and theme
 
 - **Navigation.** `NavBarControls` groups account connections, Tailscale pairing,

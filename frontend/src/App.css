@@ -716,3 +716,8 @@
   background-color: color-mix(in srgb, currentColor 18%, transparent);
   border-bottom-color: color-mix(in srgb, currentColor 35%, transparent);
 }
+
+/* Only use space left over after the collection controls and count. */
+.collection-toolbar .view-summary {
+  width: 0;
+}

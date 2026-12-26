@@ -7,6 +7,7 @@ import {
   type WebSocketRoute,
 } from "@playwright/test";
 import { readFileSync } from "node:fs";
+import { describeView } from "../src/playlists.ts";
 import { collectionFixture } from "./fixture-server.ts";
 
 const exampleTracks = Array.from({ length: 12 }, (_, index) => ({
@@ -2193,6 +2194,165 @@ test("filtered collections offer a working clear-filters action", async ({
   ).toBeVisible();
 });
 
+test("view summaries describe the grid operators and column names", () => {
+  const sort_model = [{ colId: "release_date", sort: "desc" as const }];
+  const summary = (filter_model: Record<string, unknown>) =>
+    describeView({ filter_model, sort_model }, "toolbar");
+  const text = (type: string) => ({
+    filterType: "text",
+    type,
+    filter: "techno",
+  });
+  const number = (type: string, filter = 4) => ({
+    filterType: "number",
+    type,
+    filter,
+    filterTo: 5,
+  });
+  const date = (type: string) => ({
+    filterType: "date",
+    type,
+    dateFrom: "2021-01-01 00:00:00",
+    dateTo: "2022-01-01T00:00:00",
+  });
+  for (const [type, phrase] of Object.entries({
+    contains: "contains",
+    notContains: "doesn’t contain",
+    startsWith: "starts with",
+    endsWith: "ends with",
+    equals: "is",
+    notEqual: "isn’t",
+  }))
+    expect(summary({ artists: text(type) })).toBe(`Artist ${phrase} “techno”`);
+  for (const [type, symbol, phrase] of [
+    ["equals", "=", "on"],
+    ["notEqual", "≠", "on any date except"],
+    ["greaterThan", ">", "after"],
+    ["greaterThanOrEqual", "≥", "on or after"],
+    ["lessThan", "<", "before"],
+    ["lessThanOrEqual", "≤", "on or before"],
+  ]) {
+    expect(summary({ play_count: number(type) })).toBe(`Plays ${symbol} 4`);
+    expect(summary({ release_date: date(type) })).toBe(
+      `Released ${phrase} 2021-01-01`,
+    );
+  }
+  expect(
+    summary({
+      release_date: date("inRange"),
+      rating: number("inRange"),
+      bp_id: number("inRange"),
+    }),
+  ).toBe(
+    "Released 2021-01-01 through 2022-01-01 · 4–5 stars · Beatport ID 4–5",
+  );
+  expect(
+    summary({
+      rating: number("greaterThan", 3),
+      bpm: { ...number("inRange", 125), filterTo: 130 },
+      genre: text("contains"),
+    }),
+  ).toBe("4+ stars · 125–130 BPM · Genre contains “techno”");
+  expect(summary({ rating: number("greaterThanOrEqual") })).toBe("4+ stars");
+  expect(summary({ rating: number("greaterThan", 3.5) })).toBe("> 3.5 stars");
+  expect(
+    summary({ rating: number("equals", 1), bpm: number("equals", 120) }),
+  ).toBe("1 star · 120 BPM");
+  expect(
+    summary({
+      genre: { operator: "OR", conditions: [text("blank"), text("contains")] },
+      rating: {
+        operator: "AND",
+        conditions: [number("notBlank"), number("lessThan")],
+      },
+    }),
+  ).toBe(
+    "Genre is blank or Genre contains “techno” · Rating is not blank and < 4 stars",
+  );
+  expect(
+    summary({ release_date: date("blank"), sp_id: text("futureOperator") }),
+  ).toBe("Release is blank · Spotify ID (unsupported filter)");
+});
+
+test("only the playlist description includes the default order and limit", () => {
+  const view = {
+    filter_model: {},
+    sort_model: [{ colId: "release_date", sort: "desc" as const }],
+    limit: 50,
+  };
+  expect(describeView(view)).toBe(
+    "all tracks · by Release, newest first · first 50",
+  );
+  expect(describeView(view, "toolbar")).toBe("");
+  expect(describeView({ ...view, sort_model: [] }, "toolbar")).toBe("unsorted");
+  expect(describeView({ ...view, sort_model: [] })).toBe(
+    "all tracks · unsorted · first 50",
+  );
+  expect(
+    describeView(
+      {
+        ...view,
+        sort_model: [
+          ...view.sort_model,
+          { colId: "bpm", sort: "asc" },
+          { colId: "artists", sort: "desc" },
+          { colId: "last_played", sort: "asc" },
+          { colId: "play_count", sort: "desc" },
+        ],
+      },
+      "toolbar",
+    ),
+  ).toBe(
+    "by Release, newest first, then BPM, low to high, then Artist, Z to A, then Last played, oldest first, then Plays, high to low",
+  );
+});
+
+test("a long filter summary fits beside the count and opens by keyboard", async ({
+  page,
+}) => {
+  const value = "a very long track title ".repeat(9).trim();
+  await page.addInitScript(
+    (filter) =>
+      localStorage.setItem(
+        "stereo_app_grid_state_v2",
+        JSON.stringify({
+          sort: { sortModel: [{ colId: "release_date", sort: "desc" }] },
+          filter: {
+            filterModel: {
+              title: { filterType: "text", type: "contains", filter },
+            },
+          },
+        }),
+      ),
+    value,
+  );
+  await openApp(page);
+  const summary = page.locator(".view-summary [tabindex]");
+  const full = `Title contains “${value}”`;
+  await expect(summary).toHaveText(full);
+  const text = summary.getByText(full, { exact: true });
+  expect(
+    await text.evaluate(
+      (el) =>
+        el.scrollWidth > el.clientWidth &&
+        getComputedStyle(el).textOverflow === "ellipsis",
+    ),
+  ).toBe(true);
+  const columns = page.getByRole("button", { name: "Columns", exact: true });
+  await columns.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(summary).toBeFocused();
+  await expect(page.getByRole("tooltip", { name: full })).toBeVisible();
+  await page.setViewportSize({ width: 650, height: 800 });
+  await expect(summary).toBeHidden();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(summary).toBeVisible();
+  await page
+    .getByRole("button", { name: "Reset filters and sorting", exact: true })
+    .click();
+  await expect(summary).toHaveCount(0);
+});
+
 test("resetting filters and sorting keeps the displayed columns", async ({
   page,
 }) => {
@@ -2202,6 +2362,7 @@ test("resetting filters and sorting keeps the displayed columns", async ({
     exact: true,
   });
   await expect(clear).toHaveCount(0);
+  await expect(page.locator(".view-summary")).toHaveCount(0);
 
   await page.getByRole("button", { name: "Columns", exact: true }).click();
   await page.getByRole("menuitemcheckbox", { name: "Genre" }).click();
@@ -2220,6 +2381,10 @@ test("resetting filters and sorting keeps the displayed columns", async ({
   await expect(
     page.getByRole("heading", { name: "No tracks match these filters" }),
   ).toBeVisible();
+
+  await expect(page.locator(".view-summary [tabindex]")).toHaveText(
+    "Title contains “no match” · by Title, A to Z",
+  );
 
   // From the keyboard, focus moves on to the View menu as the button goes away.
   const before = messages.length;
@@ -2263,16 +2428,21 @@ test("an unsorted view stays unsorted back from a search", async ({ page }) => {
   await expect(release).toHaveAttribute("aria-sort", "descending");
   await release.getByText("Release", { exact: true }).click();
   await expect(release).toHaveAttribute("aria-sort", "none");
+  await expect(page.locator(".view-summary [tabindex]")).toHaveText("unsorted");
 
   await page.getByRole("textbox", { name: /Search query/ }).fill("results");
   await page.keyboard.press("Enter");
-  await page.getByRole("button", { name: "Exit search", exact: true }).click();
+  const exit = page.getByRole("button", { name: "Exit search", exact: true });
+  await expect(exit).toBeVisible();
+  await expect(page.locator(".view-summary")).toHaveCount(0);
+  await exit.click();
   await expect(
     page
       .locator('.ag-row[row-index="0"]')
       .getByText("Example track", { exact: false }),
   ).toBeVisible();
   await expect(release).toHaveAttribute("aria-sort", "none");
+  await expect(page.locator(".view-summary [tabindex]")).toHaveText("unsorted");
 });
 
 test("a sort restored from the last session can be reset", async ({ page }) => {
@@ -4624,6 +4794,9 @@ test("a playlist can be left for no playlist", async ({ page }) => {
     await page.getByRole("button", { name: "Playlists", exact: true }).click();
     await page.getByRole("menuitemradio", { name: /Warmup/ }).click();
     await expect(titleHeader).toHaveAttribute("aria-sort", "ascending");
+    await expect(page.locator(".view-summary [tabindex]")).toHaveText(
+      "by Title, A to Z",
+    );
   };
 
   await openWarmup();
@@ -4633,6 +4806,7 @@ test("a playlist can be left for no playlist", async ({ page }) => {
     page.getByRole("button", { name: "Playlists", exact: true }),
   ).toBeVisible();
   await expect(titleHeader).toHaveAttribute("aria-sort", "none");
+  await expect(page.locator(".view-summary [tabindex]")).toHaveCount(0);
 
   // Resetting the view leaves the playlist rather than modifying it.
   await openWarmup();
@@ -4640,6 +4814,7 @@ test("a playlist can be left for no playlist", async ({ page }) => {
     .getByRole("button", { name: "Reset filters and sorting", exact: true })
     .click();
   await expect(titleHeader).toHaveAttribute("aria-sort", "none");
+  await expect(page.locator(".view-summary [tabindex]")).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Playlists", exact: true }),
   ).toBeVisible();
