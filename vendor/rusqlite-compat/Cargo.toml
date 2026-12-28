@@ -1,0 +1,12 @@
+[package]
+name = "rusqlite"
+version = "0.31.0"
+edition = "2021"
+publish = false
+
+[features]
+bundled = ["rusqlite/bundled"]
+
+[dependencies]
+# rookie reads cookie expiry timestamps as u64.
+rusqlite = { version = "0.43", features = ["fallible_uint"] }
