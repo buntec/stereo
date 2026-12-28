@@ -60,7 +60,14 @@ jobs:
             . -> target
             desktop/src-tauri -> target
       - run: cargo clippy --locked
-      # Live provider tests are #[ignore] and stay opt-in.
-      - run: cargo test --locked
+      - name: Run backend tests
+        env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/stereo-test.gitconfig
+        run: |
+          # Git requires a committer even for the sync tests' merge --no-commit.
+          git config --global user.name "Stereo CI"
+          git config --global user.email "ci@example.invalid"
+          # Live provider tests are #[ignore] and stay opt-in.
+          cargo test --locked
       # The recipe builds and stages the backend sidecar before checking Tauri.
       - run: just desktop-check
