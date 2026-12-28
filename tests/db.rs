@@ -604,6 +604,14 @@ async fn test_validate_db_schema_migrates_old_schema_in_place() {
     let track = db::get_track(&pool, "abc").await.unwrap().unwrap();
     assert_eq!(track.title, "Old Track");
     assert_eq!(track.sp_id, None);
+
+    // A second open must keep writes to the newly added column.
+    db::update_sp_id(&pool, "abc", "spotify-id").await.unwrap();
+    pool.close().await;
+    assert!(db::validate_db_schema(&path).await);
+    let pool = db::open_pool(&path).await.unwrap();
+    let track = db::get_track(&pool, "abc").await.unwrap().unwrap();
+    assert_eq!(track.sp_id.as_deref(), Some("spotify-id"));
 }
 
 #[tokio::test]

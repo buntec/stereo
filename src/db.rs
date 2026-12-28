@@ -1,12 +1,13 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
+    sync::Arc,
 };
 
 use anyhow::Context;
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
-    Row, SqlitePool,
+    AssertSqlSafe, Row, SqlitePool,
 };
 
 use crate::{
@@ -91,7 +92,7 @@ pub async fn insert_track(
           length, bpm, genre, key, mood, rating, play_count, last_played) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     );
-    sqlx::query(&sql)
+    sqlx::query(AssertSqlSafe(sql))
         .bind(&track.yt_id)
         .bind(track.bp_id)
         .bind(&track.sp_id)
@@ -126,16 +127,16 @@ pub async fn insert_tracks(
         return Ok(0);
     }
     let on_conflict = if ignore_existing { "IGNORE" } else { "REPLACE" };
-    let sql = format!(
+    let sql = Arc::new(format!(
         "INSERT OR {on_conflict} INTO tracks \
          (yt_id, bp_id, sp_id, mb_id, title, mix_name, artists, release_date, label, album, \
           length, bpm, genre, key, mood, rating, play_count, last_played) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    );
+    ));
     let mut tx = pool.begin().await?;
     let mut written = 0;
     for track in tracks {
-        written += sqlx::query(&sql)
+        written += sqlx::query(AssertSqlSafe(sql.clone()))
             .bind(&track.yt_id)
             .bind(track.bp_id)
             .bind(&track.sp_id)
@@ -636,14 +637,12 @@ fn build_where_clause(filter_model: &FilterModelMap) -> (String, Vec<SqlParam>) 
     (sql, params)
 }
 
-fn bind_params<'q>(
-    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-    params: &'q [SqlParam],
-) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
-    // sqlx requires homogeneous chaining; we work around dynamic types by converting all to
-    // a string representation for text/date params and using typed binds for numbers.
-    // SQLite's affinity rules handle the comparisons correctly.
-    let mut q = query;
+// The grid query builders restrict identifiers to VALID_COLUMNS and bind all user values.
+fn filtered_query(
+    sql: String,
+    params: &[SqlParam],
+) -> sqlx::query::Query<'static, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
+    let mut q = sqlx::query(AssertSqlSafe(sql));
     for p in params {
         q = match p {
             SqlParam::Text(s) => q.bind(s.as_str()),
@@ -658,9 +657,7 @@ fn bind_params<'q>(
 pub async fn count_rows(pool: &SqlitePool, filter_model: &FilterModelMap) -> anyhow::Result<i64> {
     let (where_clause, params) = build_where_clause(filter_model);
     let sql = format!("SELECT COUNT(*) FROM tracks{where_clause}");
-    let row = bind_params(sqlx::query(&sql), &params)
-        .fetch_one(pool)
-        .await?;
+    let row = filtered_query(sql, &params).fetch_one(pool).await?;
     Ok(row.get::<i64, _>(0))
 }
 
@@ -700,9 +697,7 @@ pub async fn get_rows(
     params.push(SqlParam::Int(start_row));
 
     let sql = format!("SELECT * FROM tracks{where_clause}{order_by} LIMIT ? OFFSET ?");
-    let rows = bind_params(sqlx::query(&sql), &params)
-        .fetch_all(pool)
-        .await?;
+    let rows = filtered_query(sql, &params).fetch_all(pool).await?;
 
     rows.iter().map(Track::from_db_row).collect()
 }
@@ -734,9 +729,7 @@ pub async fn get_row_index(
 
     params.push(SqlParam::Text(yt_id.to_string()));
 
-    let row = bind_params(sqlx::query(&sql), &params)
-        .fetch_optional(pool)
-        .await?;
+    let row = filtered_query(sql, &params).fetch_optional(pool).await?;
 
     Ok(row.map(|r| r.get::<i64, _>(0)).unwrap_or(-1))
 }
@@ -1107,10 +1100,10 @@ pub async fn import_from_db(
         .execute(&mut *conn)
         .await?;
 
-    let result = sqlx::query(&format!(
+    let result = sqlx::query(AssertSqlSafe(format!(
         "INSERT OR IGNORE INTO main.tracks ({col_list}) \
          SELECT {col_list} FROM source_db.tracks"
-    ))
+    )))
     .execute(&mut *conn)
     .await;
 

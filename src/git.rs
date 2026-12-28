@@ -1017,9 +1017,9 @@ async fn apply_merged_tracks(
         .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(", ");
-    let copy = format!(
+    let copy = Arc::new(format!(
         "INSERT INTO main.tracks ({shared}) SELECT {shared} FROM upstream.tracks WHERE yt_id = ?"
-    );
+    ));
     sqlx::query("BEGIN").execute(&mut conn).await?;
     for id in deleted {
         sqlx::query("DELETE FROM main.tracks WHERE yt_id = ?")
@@ -1033,7 +1033,7 @@ async fn apply_merged_tracks(
         } else {
             // Only an addition upstream is new to the local side (`merge_tracks`), as it is
             // upstream, apart from the columns that only the local file has.
-            sqlx::query(&copy)
+            sqlx::query(sqlx::AssertSqlSafe(copy.clone()))
                 .bind(&track.yt_id)
                 .execute(&mut conn)
                 .await?;
@@ -2100,7 +2100,7 @@ mod tests {
         assert_eq!(merge_play_count(None, 5, 6), 6);
     }
 
-    async fn execute(db_path: &Path, sql: &str) {
+    async fn execute(db_path: &Path, sql: &'static str) {
         let pool = db::open_pool(db_path).await.unwrap();
         sqlx::query(sql).execute(&pool).await.unwrap();
         pool.close().await;
