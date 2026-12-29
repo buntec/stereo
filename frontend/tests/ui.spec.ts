@@ -463,6 +463,78 @@ test("focused controls retain Space; global shortcuts work on the page", async (
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
+test("Space selects the focused row and Shift+Space a range", async ({
+  page,
+}) => {
+  await openApp(page);
+  const cell = page.locator('.ag-row[row-index="1"] [col-id="title"]');
+  const selected = () =>
+    page
+      .locator(".ag-row-selected")
+      .evaluateAll((rows) => rows.map((r) => r.getAttribute("row-index")));
+  await cell.click();
+  expect(await selected()).toEqual([]);
+  await page.keyboard.press("Space");
+  await expect.poll(selected).toEqual(["1"]);
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Shift+Space");
+  await expect.poll(selected).toEqual(["1", "2", "3"]);
+  await page.keyboard.press("Space");
+  await expect.poll(selected).toEqual(["1", "2"]);
+  // On the checkbox's own cell, once.
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("Space");
+  await expect.poll(selected).toEqual(["1", "2", "3"]);
+  // The selection didn't also start playback.
+  await expect(page.locator(".play-pause-button")).toHaveAccessibleName("Play");
+});
+
+test("Space selects a row whose checkbox is scrolled out of view", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openApp(page);
+  await page.locator('.ag-row[row-index="1"] [col-id="title"]').click();
+  await page.keyboard.press("ControlOrMeta+ArrowRight");
+  await expect(
+    page.locator('.ag-row[row-index="1"] .ag-selection-checkbox'),
+  ).toHaveCount(0);
+  await page.keyboard.press("Space");
+  await expect(page.locator('.ag-row[row-index="1"]')).toHaveClass(
+    /ag-row-selected/,
+  );
+});
+
+test("a clicked grid cell is outlined only for keyboard navigation", async ({
+  page,
+}) => {
+  await openApp(page);
+  const outline = () =>
+    page
+      .locator(".ag-cell-focus")
+      .evaluate((e) => getComputedStyle(e, "::before").borderTopColor);
+  await page.locator('.ag-row[row-index="1"] [col-id="title"]').click();
+  expect(await outline()).toBe("rgba(0, 0, 0, 0)");
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(outline).not.toBe("rgba(0, 0, 0, 0)");
+});
+
+test("the BPM column's name fits beside its filter button", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1900, height: 844 });
+  await openApp(page);
+  const name = page.locator(
+    '.ag-header-cell[col-id="bpm"] .ag-header-cell-text',
+  );
+  await expect(name).toHaveText("BPM");
+  expect(
+    await name.evaluate((e) => e.scrollWidth - e.clientWidth),
+  ).toBeLessThanOrEqual(0);
+});
+
 test("rating changes on click and has an explicit clear action", async ({
   page,
 }) => {
@@ -2179,7 +2251,7 @@ test("filtered collections offer a working clear-filters action", async ({
     .locator('.ag-header-cell[col-id="title"] .ag-header-cell-filter-button')
     .click();
   await page
-    .getByRole("textbox", { name: "Filter Value", exact: true })
+    .getByRole("textbox", { name: "Title Filter Value", exact: true })
     .fill("no match");
   await page.keyboard.press("Escape");
   await expect(
@@ -2552,7 +2624,7 @@ test("resetting filters and sorting keeps the displayed columns", async ({
   await expect(titleHeader).toHaveAttribute("aria-sort", "ascending");
   await titleHeader.locator(".ag-header-cell-filter-button").click();
   await page
-    .getByRole("textbox", { name: "Filter Value", exact: true })
+    .getByRole("textbox", { name: "Title Filter Value", exact: true })
     .fill("no match");
   await page.keyboard.press("Escape");
   await expect(
@@ -4627,7 +4699,7 @@ async function openWarmup(page: Page, extraCollections = [otherCollection]) {
 async function filterAndSwitchCollection(page: Page) {
   await titleColumn(page).locator(".ag-header-cell-filter-button").click();
   await page
-    .getByRole("textbox", { name: "Filter Value", exact: true })
+    .getByRole("textbox", { name: "Title Filter Value", exact: true })
     .fill("nothing");
   await page.keyboard.press("Escape");
   await expectFilteredView(page);
