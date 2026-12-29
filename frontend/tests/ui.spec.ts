@@ -2686,13 +2686,13 @@ test("waveform arrow keys seek five seconds instead of triggering global shortcu
   await expect(slider).toBeEnabled();
   await page.locator(".play-pause-button").click();
   await expect(page.locator(".play-pause-button")).toHaveAccessibleName("Play");
-  const before = Number(await slider.getAttribute("aria-valuenow"));
   await slider.focus();
+  // Playback may have got past the first second, or the position not caught up with it.
+  await page.keyboard.press("Home");
+  await expect(slider).toHaveAttribute("aria-valuenow", "0");
   await page.keyboard.press("ArrowRight");
   // One step is 5 seconds, and the arrow key doesn't also skip tracks.
-  await expect
-    .poll(async () => Number(await slider.getAttribute("aria-valuenow")))
-    .toBeCloseTo(before + 5, 0);
+  await expect(slider).toHaveAttribute("aria-valuenow", "5");
   await expect(page.getByText("00:05", { exact: true })).toBeVisible();
 });
 
@@ -5080,6 +5080,8 @@ test("the collection widget opens the open collection's stats", async ({
   page,
 }) => {
   const { send } = await openApp(page);
+  // The collection is open: opening it clears any stats sent before.
+  await expect(page.locator('.ag-row[row-index="0"]')).toBeVisible();
   const stats = page.locator(".collection-group .collection-stats");
   await expect(stats).toBeDisabled();
   send({
