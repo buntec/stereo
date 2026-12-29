@@ -1119,9 +1119,13 @@ test("dragging a fixed column of a cramped grid keeps the free-text proportions"
   // At the free-text columns' minimum widths, widen Plays.
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(async () => widthOf("title")).toBe(100);
-  await page
-    .locator(".grid .ag-body-horizontal-scroll-viewport")
-    .evaluate((e) => (e.scrollLeft = e.scrollWidth));
+  // Again if the grid was still laying out its columns, which undoes the scroll.
+  await expect(async () => {
+    await page
+      .locator(".grid .ag-body-horizontal-scroll-viewport")
+      .evaluate((e) => (e.scrollLeft = e.scrollWidth));
+    await expect(header("play_count")).toBeInViewport({ timeout: 500 });
+  }).toPass();
   const plays = await widthOf("play_count");
   await drag("play_count", 45);
   await expect.poll(async () => (await savedFlex()).plays).toBe(plays + 45);
@@ -2399,6 +2403,8 @@ test("a crowded collection toolbar never wraps because of the summary @webkit", 
   page,
 }) => {
   const { send } = await openApp(page);
+  // The collection is open: opening it clears any playlists sent before.
+  await expect(page.locator('.ag-row[row-index="0"]')).toBeVisible();
   const name =
     "Friday night warmup at the harbour club, deep and dubby selection";
   send({
