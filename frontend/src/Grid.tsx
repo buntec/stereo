@@ -376,6 +376,36 @@ const TOUCH_ROW_HEIGHT = 40;
 const useRowHeight = () =>
   useMediaQuery("(pointer: coarse)") ? TOUCH_ROW_HEIGHT : ROW_HEIGHT;
 
+// Space on a focused cell toggles its row's selection, and Shift+Space selects a range.
+// ag-Grid only does so itself where a click selects the row too, or on the checkbox's cell.
+const toggleRowOnSpace = (
+  ev: CellKeyDownEvent<ITrack> | FullWidthCellKeyDownEvent<ITrack>,
+) => {
+  const key = ev.event as KeyboardEvent | null | undefined;
+  if (key?.key !== " " || key.repeat) return;
+  if (key.metaKey || key.ctrlKey || key.altKey) return;
+  // Not a button in the cell, which Space activates.
+  const cell = key.target;
+  if (!(cell instanceof Element) || !cell.matches(".ag-cell")) return;
+  if (cell.querySelector(".ag-selection-checkbox")) return;
+  const checkbox = cell
+    .closest(".ag-row")
+    ?.querySelector(".ag-selection-checkbox input");
+  if (checkbox) {
+    // The checkbox also keeps track of where a range starts.
+    checkbox.dispatchEvent(
+      new MouseEvent("click", {
+        bubbles: true,
+        cancelable: true,
+        shiftKey: key.shiftKey,
+      }),
+    );
+  } else {
+    // Its column is scrolled out of view.
+    ev.node.setSelected(!ev.node.isSelected(), false, "spaceKey");
+  }
+};
+
 const compactSelectionColumn: SelectionColumnDef = {
   width: 32,
   minWidth: 32,
@@ -1151,6 +1181,7 @@ export const SearchResultsGrid = ({
         rowHeight={rowHeight}
         context={context}
         onSelectionChanged={onSelectionChanged}
+        onCellKeyDown={toggleRowOnSpace}
         onColumnResized={keepFlexAfterResize}
         onGridSizeChanged={refitFlexColumns}
       />
@@ -1549,6 +1580,7 @@ export const TracksGrid = ({
       ) {
         onSelectAll();
       }
+      toggleRowOnSpace(ev);
     },
     [onSelectAll],
   );

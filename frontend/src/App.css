@@ -202,8 +202,14 @@
 /* ag-Grid outlines the focused cell, which after a click (on a play button, say) lingers on
    a row other than the playing one. Show it only for keyboard navigation. Cells keep focus,
    which Cmd/Ctrl+A (onCellKeyDown in Grid.tsx) relies on. */
-.grid .ag-cell.ag-cell-focus:not(:focus-visible, :has(:focus-visible)) {
+.grid .ag-cell.ag-cell-focus:not(:focus-visible, :has(:focus-visible))::before {
   border-color: transparent;
+}
+
+/* ag-Grid's gap before the filter button, for which the narrowest columns (BPM) have no
+   room next to their name. */
+.grid .ag-header-cell .ag-header-cell-filter-button {
+  margin-inline: 0;
 }
 
 /* "Show playing track" / "Back to top", over the grid's bottom-right corner, clear of its
